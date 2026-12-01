@@ -6,7 +6,7 @@ use thiserror::Error;
 
 use crate::{config, tunnel};
 
-#[derive(Debug, Args, Clone)]
+#[derive(Debug, Args, Clone, Default)]
 pub struct RunArgs {
     /// Backend base URL (http://localhost:8000, https://dashboard.sealgate.ai, ...).
     /// Falls back to `backend_url` in `~/.config/sealgate-stdiod/config.toml`.
@@ -23,6 +23,15 @@ pub struct RunArgs {
     /// Human-readable device label (shown in the admin UI).
     #[arg(long, env = "SEALGATE_DEVICE_LABEL")]
     pub label: Option<String>,
+}
+
+impl RunArgs {
+    pub(crate) fn has_overrides(&self) -> bool {
+        self.backend.is_some()
+            || self.api_key.is_some()
+            || self.device_id.is_some()
+            || self.label.is_some()
+    }
 }
 
 #[derive(Debug, Error)]

@@ -215,6 +215,25 @@ credential. `logout` removes authentication while retaining preferences;
 
 </details>
 
+## Connect to multiple backends
+
+Keep your existing sign-in and add a named profile for each additional backend.
+One daemon opens a separate WebSocket for each signed-in profile. Each profile
+has its own credentials, connection state, and MCP server processes.
+
+```sh
+sealgate-stdiod login --profile staging --backend https://staging.example.com
+sealgate-stdiod status --profile staging
+sealgate-stdiod logout --profile staging
+```
+
+Complete browser authorization for each new backend once. A running daemon
+discovers new profiles automatically. If the service is not installed, run
+`sealgate-stdiod install` once after signing in. Commands without `--profile`
+continue to use your existing default sign-in. Named profiles are stored under
+`~/.config/sealgate-stdiod/profiles/`. Use `--profile` with `server` commands
+to manage MCP servers for that backend.
+
 ## Files on disk
 
 TLDR: the daemon keeps almost nothing durable - the backend is the source of truth.

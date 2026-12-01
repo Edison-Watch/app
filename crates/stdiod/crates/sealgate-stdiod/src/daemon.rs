@@ -15,6 +15,7 @@
 //! 4. Auth failures (401/403) enter ``needs_reauth`` and wait for the
 //!    on-disk credential to change before reconnecting.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -25,9 +26,8 @@ use sealgate_tunnel_protocol::{
 };
 use tokio::sync::{mpsc, watch, Mutex};
 use tokio::time::sleep;
-use tracing::{debug, info, warn};
+use tracing::{debug, info, warn, Instrument};
 
-use crate::config;
 pub use crate::daemon_auth::RunArgs;
 use crate::daemon_auth::{
     connection_error_message, is_auth_rejection, is_protocol_rejection, requires_child_reset,
@@ -38,6 +38,7 @@ use crate::power::controller::{KeepAwake, ReportTarget};
 use crate::state::{ConnectionState, State, StateWriter};
 use crate::supervisor::Supervisor;
 use crate::tunnel::{self, OutgoingHandle};
+use crate::{config, paths};
 
 // The daemon pings every 15s and considers the connection dead if no pong
 // arrives within HEARTBEAT_STALE_AFTER. On stale, the WS is closed and
@@ -59,6 +60,81 @@ const CONFIG_POLL_INTERVAL: Duration = Duration::from_secs(1);
 pub async fn run(args: RunArgs) -> Result<()> {
     #[cfg(windows)]
     crate::platform::windows::kill_children_on_exit();
+    crate::proc::init_child_env().await;
+
+    let (shutdown, signal) = watch::channel(false);
+    let mut sessions = tokio::task::JoinSet::new();
+    let mut active_profiles = HashSet::new();
+    let mut poll = tokio::time::interval(CONFIG_POLL_INTERVAL);
+    let stop = crate::process_shutdown::wait();
+    tokio::pin!(stop);
+
+    let outcome = loop {
+        tokio::select! {
+            _ = &mut stop => break Ok(()),
+            _ = poll.tick() => {
+                // The default may be waiting for its first login. A named
+                // profile joins the daemon only after its config is saved.
+                if active_profiles.insert(None) {
+                    sessions.spawn(run_profile(None, args.clone(), signal.clone()));
+                }
+                match paths::profile_names() {
+                    Ok(names) => {
+                        for name in names {
+                            let profile = Some(name);
+                            if active_profiles.insert(profile.clone()) {
+                                sessions.spawn(run_profile(profile, RunArgs::default(), signal.clone()));
+                            }
+                        }
+                    }
+                    Err(error) => warn!(%error, "could not discover backend profiles"),
+                }
+            }
+            Some(result) = sessions.join_next() => match result {
+                Ok((None, Err(error))) if args.has_overrides() => break Err(error),
+                Ok((profile, result)) => {
+                    if let Err(error) = result {
+                        warn!(profile = profile.as_deref().unwrap_or("default"), %error, "backend session stopped; will retry");
+                    }
+                    active_profiles.remove(&profile);
+                }
+                Err(error) => break Err(error.into()),
+            },
+        }
+    };
+
+    shutdown.send_replace(true);
+    while let Some(result) = sessions.join_next().await {
+        let (profile, result) = result?;
+        if let Err(error) = result {
+            warn!(profile = profile.as_deref().unwrap_or("default"), %error, "backend session failed during shutdown");
+        }
+    }
+    outcome
+}
+
+async fn run_profile(
+    profile: Option<String>,
+    args: RunArgs,
+    signal: watch::Receiver<bool>,
+) -> (Option<String>, Result<()>) {
+    let span = tracing::info_span!(
+        "backend_session",
+        profile = profile.as_deref().unwrap_or("default")
+    );
+    let result = paths::with_profile(profile.clone(), run_backend(args, signal))
+        .instrument(span)
+        .await;
+    (profile, result)
+}
+
+async fn wait_for_shutdown(mut signal: watch::Receiver<bool>) {
+    let _ = signal.wait_for(|shutdown| *shutdown).await;
+}
+
+async fn run_backend(args: RunArgs, signal: watch::Receiver<bool>) -> Result<()> {
+    let shutdown_signal = wait_for_shutdown(signal);
+    tokio::pin!(shutdown_signal);
     let initial = ResolvedRun::from_args(&args);
     // The keep-awake status from the previous run: its local choice applies
     // while config.toml cannot be read. Its dashboard value applies until the
@@ -67,15 +143,18 @@ pub async fn run(args: RunArgs) -> Result<()> {
     let previous_keep_awake = State::load()
         .ok()
         .and_then(|state| previous_keep_awake(state, initial.as_ref().ok()));
-    let writer = StateWriter::new(State {
-        backend_url: initial.as_ref().ok().map(|value| value.backend.clone()),
-        device_id: initial.as_ref().ok().map(|value| value.device_id.clone()),
-        device_label: initial.as_ref().ok().map(|value| value.label.clone()),
-        pid: Some(std::process::id()),
-        ..State::default()
-    });
+    let writer = StateWriter::new_at(
+        State {
+            backend_url: initial.as_ref().ok().map(|value| value.backend.clone()),
+            device_id: initial.as_ref().ok().map(|value| value.device_id.clone()),
+            device_label: initial.as_ref().ok().map(|value| value.label.clone()),
+            pid: Some(std::process::id()),
+            ..State::default()
+        },
+        paths::state_file()?,
+    );
     writer.update(|_| {}).await;
-    let keep_awake = KeepAwake::start(previous_keep_awake, writer.clone());
+    let keep_awake = KeepAwake::start(previous_keep_awake, writer.clone(), paths::config_file()?);
     let mut resolved = match initial {
         Ok(resolved) => resolved,
         Err(ResolveRunError::AwaitingLogin) => {
@@ -88,7 +167,10 @@ pub async fn run(args: RunArgs) -> Result<()> {
                 })
                 .await;
             loop {
-                sleep(CONFIG_POLL_INTERVAL).await;
+                tokio::select! {
+                    _ = &mut shutdown_signal => return Ok(()),
+                    _ = sleep(CONFIG_POLL_INTERVAL) => {}
+                }
                 if let Ok(resolved) = ResolvedRun::from_args(&args) {
                     break resolved;
                 }
@@ -106,11 +188,6 @@ pub async fn run(args: RunArgs) -> Result<()> {
         })
         .await;
 
-    // Resolve the interactive login-shell PATH once, up front, so child MCP
-    // servers can find version-manager node/npx (nvm/fnm/...) - the daemon's own
-    // (systemd/launchd) PATH doesn't include shell-rc additions. See proc.rs.
-    crate::proc::init_child_env().await;
-
     // The supervisor - and the broker handle the children depend on -
     // live across reconnects. ``apply_snapshot`` on each new WS will
     // diff and reconcile.
@@ -125,8 +202,6 @@ pub async fn run(args: RunArgs) -> Result<()> {
     )));
 
     let mut backoff = BACKOFF_MIN;
-    let shutdown_signal = crate::process_shutdown::wait();
-    tokio::pin!(shutdown_signal);
     loop {
         let result = tokio::select! {
             result = run_one_session(&resolved, &args, supervisor.clone(), &outgoing, &writer, &keep_awake) => result,
@@ -212,7 +287,13 @@ pub async fn run(args: RunArgs) -> Result<()> {
         let current_env_namespace = resolved.env_namespace();
         let next_env_namespace = next.env_namespace();
         if current_env_namespace != next_env_namespace {
-            let env_store = EnvStore::open_for(next_env_namespace.as_deref())?;
+            let env_store = match EnvStore::open_for(next_env_namespace.as_deref()) {
+                Ok(store) => store,
+                Err(error) => {
+                    supervisor.lock().await.shutdown_children().await;
+                    return Err(error);
+                }
+            };
             supervisor.lock().await.switch_env_store(env_store).await;
         } else if reset_children {
             supervisor.lock().await.shutdown_children().await;
@@ -321,6 +402,7 @@ async fn wait_for_config(
             return current.clone();
         }
         let sleep_for = deadline
+            .filter(|_| !saw_unusable_config)
             .map(|deadline| {
                 deadline
                     .saturating_duration_since(Instant::now())
@@ -354,6 +436,19 @@ async fn wait_for_connection_change(
     }
 }
 
+// A shutdown can cancel run_one_session while any of its tasks are still
+// running. Dropping a JoinHandle alone would leave that task detached.
+#[derive(Default)]
+struct SessionTasks(Vec<tokio::task::AbortHandle>);
+
+impl Drop for SessionTasks {
+    fn drop(&mut self) {
+        for task in &self.0 {
+            task.abort();
+        }
+    }
+}
+
 /// One connect + drain pass. Returns Ok when the WS closed cleanly (we'll
 /// reconnect), Err on connect failure.
 async fn run_one_session(
@@ -375,9 +470,11 @@ async fn run_one_session(
     let (incoming_tx, mut incoming_rx) = mpsc::channel::<TunnelFrame>(64);
 
     // Wire the broker before any task can publish a frame.
-    outgoing.set(outgoing_tx.clone());
+    outgoing.set(outgoing_tx);
 
+    let mut tasks = SessionTasks::default();
     let mut ws_task = tokio::spawn(tunnel::run_frame_loop(ws, outgoing_rx, incoming_tx));
+    tasks.0.push(ws_task.abort_handle());
 
     // client_hello: announce which servers we already have running so the
     // backend can reconcile.
@@ -420,6 +517,8 @@ async fn run_one_session(
         tokio::spawn(heartbeat(outgoing, last_pong, keep_awake.clone()))
     };
 
+    tasks.0.push(hb_task.abort_handle());
+
     // Children that exit on their own are started again, with backoff
     // (Supervisor::respawn_exited). Only after server_hello: a respawn sends
     // frames the backend refuses before it has registered the device, and the
@@ -443,6 +542,8 @@ async fn run_one_session(
         })
     };
 
+    tasks.0.push(respawn_task.abort_handle());
+
     let session = SessionContext {
         keep_awake,
         target: ReportTarget {
@@ -453,7 +554,7 @@ async fn run_one_session(
         sent: keep_awake_sent,
         resume_sent,
     };
-    let result = tokio::select! {
+    tokio::select! {
         biased;
         r = drain_incoming(supervisor.clone(), &mut incoming_rx, last_pong, writer, &hello_tx, &session) => match r {
             Ok(()) => websocket_task_result(&mut ws_task).await,
@@ -471,12 +572,7 @@ async fn run_one_session(
             info!("configuration changed; restarting authenticated session");
             Ok(())
         }
-    };
-    hb_task.abort();
-    respawn_task.abort();
-    ws_task.abort();
-    drop(outgoing_tx);
-    result
+    }
 }
 
 async fn websocket_task_result(task: &mut tokio::task::JoinHandle<Result<()>>) -> Result<()> {

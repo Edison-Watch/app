@@ -281,13 +281,16 @@ export async function login(input: StdiodLoginInput): Promise<StdiodResult> {
   }
 }
 
-export async function uninstall(opts: { purge?: boolean } = {}): Promise<StdiodResult> {
+export async function uninstall(
+  opts: { purge?: boolean; keepProfiles?: boolean } = {}
+): Promise<StdiodResult> {
   if (dryRun()) return { ok: true }
   const missing = await ensureBinary()
   if (missing) return missing
   invalidateInstalledCache()
   const args = ['uninstall']
   if (opts.purge) args.push('--purge')
+  if (opts.keepProfiles) args.push('--keep-profiles')
   stdiodLog(`uninstall: purge=${Boolean(opts.purge)}`)
   try {
     const result = await runStdiod(args)
@@ -327,10 +330,8 @@ export async function resetStdiod(input: StdiodLoginInput): Promise<StdiodResult
   const deviceLabel = input.deviceLabel ?? state?.device_label ?? undefined
   stdiodLog(`reset: starting (preserving deviceId=${deviceId ?? '(default)'})`)
 
-  // 1. Stop + wipe everything stdiod-related. --purge also deletes the log
-  //    dir, so any client.log lines above are lost; the steps below run
-  //    after the purge and re-create the file, capturing the reset outcome.
-  const torn = await uninstall({ purge: true })
+  // Reset the default sign-in and logs while preserving named backend profiles.
+  const torn = await uninstall({ purge: true, keepProfiles: true })
   if (!torn.ok) {
     stdiodLog(`reset: teardown failed: ${torn.errorCode ?? ''} ${torn.errorMessage ?? ''}`)
     return torn

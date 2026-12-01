@@ -145,13 +145,12 @@ impl State {
 #[derive(Clone)]
 pub struct StateWriter {
     inner: Arc<Mutex<State>>,
-    /// Where to write. `None` resolves [`paths::state_file`] at write time,
-    /// which is what the daemon does; tests set an explicit path so they can
-    /// assert on the bytes that reach disk.
+    /// The daemon pins the path so worker tasks and threads write to their profile.
     path: Option<PathBuf>,
 }
 
 impl StateWriter {
+    #[cfg(test)]
     pub fn new(initial: State) -> Self {
         Self {
             inner: Arc::new(Mutex::new(initial)),
@@ -160,7 +159,6 @@ impl StateWriter {
     }
 
     /// A writer pinned to `path` instead of the per-user config dir.
-    #[cfg(test)]
     pub fn new_at(initial: State, path: PathBuf) -> Self {
         Self {
             inner: Arc::new(Mutex::new(initial)),
@@ -186,14 +184,10 @@ impl StateWriter {
         let mut guard = self.inner.lock().await;
         f(&mut guard);
         guard.generation = guard.generation.saturating_add(1);
-        let path = match self.path.clone().map(Ok).unwrap_or_else(paths::state_file) {
-            Ok(p) => p,
-            Err(e) => {
-                debug!(error = %e, "state.json: cannot resolve path; skipping write");
-                return;
-            }
+        let Some(path) = &self.path else {
+            return;
         };
-        if let Err(e) = guard.write_atomic(&path) {
+        if let Err(e) = guard.write_atomic(path) {
             debug!(error = %e, "state.json: write failed; skipping");
         }
     }

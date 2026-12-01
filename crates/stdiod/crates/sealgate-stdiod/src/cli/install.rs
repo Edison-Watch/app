@@ -29,6 +29,9 @@ pub struct UninstallArgs {
     /// `--purge` to wipe everything stdiod-related.
     #[arg(long)]
     pub purge: bool,
+    /// Preserve named backend credentials and preferences during a default sign-in reset.
+    #[arg(long, requires = "purge")]
+    pub keep_profiles: bool,
 }
 
 pub fn install(_args: InstallArgs) -> Result<()> {
@@ -55,27 +58,54 @@ pub fn uninstall(args: UninstallArgs) -> Result<()> {
     // uninstall, even without ``--purge``. config.toml stays because it
     // carries the user's credentials.
     if let Ok(state_path) = paths::state_file() {
-        match std::fs::remove_file(&state_path) {
-            Ok(()) => info!(path = %state_path.display(), "removed state.json"),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => {
-                tracing::warn!(error = %e, "failed to remove state.json; continuing");
+        remove_state(&state_path);
+    }
+    match paths::profile_names() {
+        Ok(names) => {
+            for name in names {
+                remove_state(&paths::profile_dir(&name)?.join("state.json"));
             }
         }
+        Err(error) => tracing::warn!(%error, "could not discover backend profiles"),
     }
     if args.purge {
-        purge_user_data().context("purge")?;
+        purge_user_data(args.keep_profiles).context("purge")?;
     }
     Ok(())
 }
 
-fn purge_user_data() -> Result<()> {
-    let config_dir = paths::config_dir()?;
-    if config_dir.exists() {
-        std::fs::remove_dir_all(&config_dir)
+fn remove_state(path: &std::path::Path) {
+    match std::fs::remove_file(path) {
+        Ok(()) => info!(path = %path.display(), "removed state.json"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => tracing::warn!(%error, path = %path.display(), "failed to remove state.json"),
+    }
+}
+
+fn purge_config(config_dir: &std::path::Path, keep_profiles: bool) -> Result<()> {
+    if keep_profiles {
+        for entry in std::fs::read_dir(config_dir)? {
+            let entry = entry?;
+            if entry.file_name() == paths::PROFILES_DIRECTORY {
+                continue;
+            }
+            if entry.file_type()?.is_dir() {
+                std::fs::remove_dir_all(entry.path())?;
+            } else {
+                std::fs::remove_file(entry.path())?;
+            }
+        }
+    } else if config_dir.exists() {
+        std::fs::remove_dir_all(config_dir)
             .with_context(|| format!("removing {}", config_dir.display()))?;
         info!(path = %config_dir.display(), "purged config dir");
     }
+    Ok(())
+}
+
+fn purge_user_data(keep_profiles: bool) -> Result<()> {
+    let config_dir = paths::config_dir()?;
+    purge_config(&config_dir, keep_profiles)?;
     let log_dir = paths::log_dir()?;
     if log_dir.exists() {
         std::fs::remove_dir_all(&log_dir)
@@ -84,4 +114,28 @@ fn purge_user_data() -> Result<()> {
     }
     println!("Purged config and logs.");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_reset_preserves_named_profile_credentials() {
+        let root =
+            std::env::temp_dir().join(format!("stdiod-profile-purge-{}", std::process::id()));
+        let profile = root.join(paths::PROFILES_DIRECTORY).join("staging");
+        std::fs::create_dir_all(&profile).unwrap();
+        std::fs::write(root.join("config.toml"), "default-config").unwrap();
+        std::fs::write(profile.join("config.toml"), "staging-config").unwrap();
+
+        purge_config(&root, true).unwrap();
+        assert!(!root.join("config.toml").exists());
+        assert_eq!(
+            std::fs::read_to_string(profile.join("config.toml")).unwrap(),
+            "staging-config"
+        );
+        purge_config(&root, false).unwrap();
+        assert!(!root.exists());
+    }
 }

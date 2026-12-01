@@ -68,6 +68,17 @@ pub fn run(_args: StatusArgs) -> Result<()> {
         }
     }
 
+    if !paths::profile_selected() {
+        if let Ok(names) = paths::profile_names() {
+            if !names.is_empty() {
+                println!(
+                    "Backend profiles: {} (use `status --profile <name>`)",
+                    names.join(", ")
+                );
+            }
+        }
+    }
+
     // Exit codes describe HEALTH; the line printed above describes the cause.
     // So "loaded but dead" and "never loaded" both map to EXIT_NOT_RUNNING
     // rather than growing a fourth code - callers branch on healthy/unhealthy,

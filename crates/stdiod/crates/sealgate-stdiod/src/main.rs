@@ -46,6 +46,9 @@ pub const DAEMON_VERSION: &str = env!("SEALGATE_DAEMON_VERSION");
 struct Cli {
     #[command(subcommand)]
     command: Command,
+    /// Select a named backend profile for login, logout, status, keep-awake or server.
+    #[arg(long, global = true, value_parser = paths::validate_profile)]
+    profile: Option<String>,
     /// For the Windows setup program, which runs a step in the background and
     /// follows it through files (src/setup/stepio.rs): exit (code 130) as soon
     /// as this file exists.
@@ -118,6 +121,18 @@ fn open_daemon_log() -> Option<std::fs::File> {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+    if cli.profile.is_some()
+        && !matches!(
+            cli.command,
+            Command::Login(_)
+                | Command::Logout(_)
+                | Command::Status(_)
+                | Command::KeepAwake(_)
+                | Command::Server(_)
+        )
+    {
+        anyhow::bail!("--profile is available for login, logout, status, keep-awake and server");
+    }
     if let Some(path) = &cli.output_file {
         if let Err(e) = setup::stepio::redirect_output(path) {
             eprintln!("could not write output to {}: {e}", path.display());
@@ -170,20 +185,25 @@ async fn main() -> anyhow::Result<()> {
             .init(),
     }
 
-    let result = match cli.command {
-        Command::Run(args) => daemon::run(args).await,
-        Command::Login(args) => cli::login::run(args).await,
-        Command::Logout(args) => cli::logout::run(args).await,
-        Command::Install(args) => cli::install::install(args),
-        Command::Uninstall(args) => cli::install::uninstall(args),
-        Command::Restart(args) => cli::install::restart(args),
-        Command::Status(args) => cli::status::run(args),
-        Command::Logs(args) => cli::logs::run(args),
-        Command::Update(args) => cli::update::run(args).await,
-        Command::KeepAwake(args) => cli::keep_awake::run(args),
-        Command::Server(args) => cli::server::run(cli::server::ServerArgs { command: args }).await,
-        Command::Setup(command) => setup::stepio::exit(setup::run(command).await),
-    };
+    let result = paths::with_profile(cli.profile, async {
+        match cli.command {
+            Command::Run(args) => daemon::run(args).await,
+            Command::Login(args) => cli::login::run(args).await,
+            Command::Logout(args) => cli::logout::run(args).await,
+            Command::Install(args) => cli::install::install(args),
+            Command::Uninstall(args) => cli::install::uninstall(args),
+            Command::Restart(args) => cli::install::restart(args),
+            Command::Status(args) => cli::status::run(args),
+            Command::Logs(args) => cli::logs::run(args),
+            Command::Update(args) => cli::update::run(args).await,
+            Command::KeepAwake(args) => cli::keep_awake::run(args),
+            Command::Server(args) => {
+                cli::server::run(cli::server::ServerArgs { command: args }).await
+            }
+            Command::Setup(command) => setup::stepio::exit(setup::run(command).await),
+        }
+    })
+    .await;
     // With an exit-code file, every way out records its code, errors included.
     if setup::stepio::has_exit_code_file() {
         match result {
