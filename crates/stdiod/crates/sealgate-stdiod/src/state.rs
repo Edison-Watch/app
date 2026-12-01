@@ -150,7 +150,7 @@ pub struct StateWriter {
 }
 
 impl StateWriter {
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub fn new(initial: State) -> Self {
         Self {
             inner: Arc::new(Mutex::new(initial)),
