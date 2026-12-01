@@ -160,7 +160,7 @@ fn schtasks(args: &[&str]) -> Result<std::process::Output> {
 pub fn install() -> Result<()> {
     // Refuse to install without credentials - the daemon would just spin in a
     // reconnect loop. Surface the error now, not later in the logs.
-    crate::config::ensure_daemon_installable()?;
+    crate::daemon_profiles::ensure_daemon_installable()?;
 
     let binary = std::env::current_exe().context("could not resolve current exe path")?;
     let user = current_user();

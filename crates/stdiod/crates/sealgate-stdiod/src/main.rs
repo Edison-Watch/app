@@ -16,6 +16,7 @@ mod cli;
 mod config;
 mod daemon;
 mod daemon_auth;
+mod daemon_profiles;
 mod env_store;
 mod http;
 mod machine_id;
@@ -65,7 +66,7 @@ struct Cli {
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Run the daemon in the foreground. v1 MVP entry point.
-    Run(daemon::RunArgs),
+    Run(daemon_auth::RunArgs),
     /// Authorize this device in a browser and persist its client credential.
     Login(cli::login::LoginArgs),
     /// Revoke the current client credential and remove local account bindings.
@@ -187,7 +188,7 @@ async fn main() -> anyhow::Result<()> {
 
     let result = paths::with_profile(cli.profile, async {
         match cli.command {
-            Command::Run(args) => daemon::run(args).await,
+            Command::Run(args) => daemon_profiles::run(args).await,
             Command::Login(args) => cli::login::run(args).await,
             Command::Logout(args) => cli::logout::run(args).await,
             Command::Install(args) => cli::install::install(args),

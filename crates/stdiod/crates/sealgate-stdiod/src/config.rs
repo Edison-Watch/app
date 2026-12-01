@@ -105,24 +105,6 @@ impl std::fmt::Debug for PersistedConfig {
     }
 }
 
-/// A single installed daemon can start with any usable backend profile.
-pub fn ensure_daemon_installable() -> Result<()> {
-    let default = PersistedConfig::load().and_then(|config| config.ensure_installable());
-    if default.is_ok() {
-        return default;
-    }
-    for name in crate::paths::profile_names()? {
-        let path = crate::paths::profile_dir(&name)?.join("config.toml");
-        if PersistedConfig::load_from(&path)
-            .and_then(|config| config.ensure_installable())
-            .is_ok()
-        {
-            return Ok(());
-        }
-    }
-    default
-}
-
 impl PersistedConfig {
     /// Load from `~/.config/sealgate-stdiod/config.toml`. Missing file is OK
     /// and returns [`PersistedConfig::default`] so first-run / env-only
