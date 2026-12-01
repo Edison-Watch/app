@@ -142,8 +142,11 @@ pub(crate) async fn submit(
 
 fn format_create_result(name: &str, response: ClientCreateRequestResponse) -> String {
     if response.auto_approved {
+        let profile_option = crate::paths::profile_name()
+            .map(|profile| format!(" --profile {profile}"))
+            .unwrap_or_default();
         format!(
-            "Request '{name}' was auto-approved (request ID {}). Run `sealgate-stdiod status` to confirm it has spawned.",
+            "Request '{name}' was auto-approved (request ID {}). Run `sealgate-stdiod status{profile_option}` to confirm it has spawned.",
             response.request_id
         )
     } else {

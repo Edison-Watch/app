@@ -25,15 +25,6 @@ pub struct RunArgs {
     pub label: Option<String>,
 }
 
-impl RunArgs {
-    pub(crate) fn has_overrides(&self) -> bool {
-        self.backend.is_some()
-            || self.api_key.is_some()
-            || self.device_id.is_some()
-            || self.label.is_some()
-    }
-}
-
 #[derive(Debug, Error)]
 pub(crate) enum ResolveRunError {
     #[error("credentials are missing or incomplete; run `sealgate-stdiod login`")]

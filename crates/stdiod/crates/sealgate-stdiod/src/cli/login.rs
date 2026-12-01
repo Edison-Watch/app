@@ -242,8 +242,8 @@ fn save_login(cfg: &PersistedConfig) -> Result<()> {
     crate::power::save_keeping_power(cfg, &path)?;
     info!(path = %path.display(), "wrote config.toml");
     println!("Saved {}", path.display());
-    if paths::profile_selected() {
-        println!("The running daemon picks up this profile automatically. If the service is not installed, run `sealgate-stdiod install`.");
+    if paths::profile_name().is_some() {
+        println!("A running daemon picks up this profile automatically. To start the service, run `sealgate-stdiod install`.");
     } else {
         println!("Next: `sealgate-stdiod install` to register the supervisor service.");
     }

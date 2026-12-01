@@ -3,7 +3,7 @@
 //!
 //! Connection lifecycle:
 //!
-//! 1. Outer ``run`` loop keeps a long-lived [`Supervisor`] across WS
+//! 1. ``run_backend`` loop keeps a long-lived [`Supervisor`] across WS
 //!    reconnects. Children survive transient disconnects - their
 //!    [`OutgoingHandle`] is rewired on each new WS so MCP frames keep
 //!    flowing without restarting subprocesses.

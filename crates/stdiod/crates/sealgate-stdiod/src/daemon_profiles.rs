@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use tokio::sync::watch;
+use tokio::time::sleep;
 use tracing::{warn, Instrument};
 
 use crate::config::PersistedConfig;
@@ -12,6 +13,7 @@ use crate::daemon_auth::RunArgs;
 use crate::{daemon, paths};
 
 const PROFILE_POLL_INTERVAL: Duration = Duration::from_secs(1);
+const PROFILE_RETRY_DELAY: Duration = Duration::from_secs(10);
 
 pub async fn run(args: RunArgs) -> Result<()> {
     #[cfg(windows)]
@@ -46,42 +48,42 @@ pub async fn run(args: RunArgs) -> Result<()> {
                     Err(error) => warn!(%error, "could not discover backend profiles"),
                 }
             }
-            Some(result) = sessions.join_next() => match result {
-                Ok((None, Err(error))) if args.has_overrides() => break Err(error),
-                Ok((profile, result)) => {
-                    if let Err(error) = result {
-                        warn!(profile = profile.as_deref().unwrap_or("default"), %error, "backend session stopped; will retry");
-                    }
-                    active_profiles.remove(&profile);
+            Some(result) = sessions.join_next() => {
+                // A session exits normally only after shutdown is requested.
+                // A panic is a daemon failure so the service manager can restart it.
+                if let Err(error) = result {
+                    break Err(error.into());
                 }
-                Err(error) => break Err(error.into()),
             },
         }
     };
 
     shutdown.send_replace(true);
     while let Some(result) = sessions.join_next().await {
-        let (profile, result) = result?;
-        if let Err(error) = result {
-            warn!(profile = profile.as_deref().unwrap_or("default"), %error, "backend session failed during shutdown");
-        }
+        result?;
     }
     outcome
 }
 
-async fn run_profile(
-    profile: Option<String>,
-    args: RunArgs,
-    signal: watch::Receiver<bool>,
-) -> (Option<String>, Result<()>) {
+async fn run_profile(profile: Option<String>, args: RunArgs, signal: watch::Receiver<bool>) {
     let span = tracing::info_span!(
         "backend_session",
         profile = profile.as_deref().unwrap_or("default")
     );
-    let result = paths::with_profile(profile.clone(), daemon::run_backend(args, signal))
-        .instrument(span)
-        .await;
-    (profile, result)
+    paths::with_profile(profile, async {
+        loop {
+            match daemon::run_backend(args.clone(), signal.clone()).await {
+                Ok(()) => return,
+                Err(error) => warn!(%error, "backend session stopped; will retry"),
+            }
+            tokio::select! {
+                _ = sleep(PROFILE_RETRY_DELAY) => {}
+                _ = wait_for_shutdown(signal.clone()) => return,
+            }
+        }
+    })
+    .instrument(span)
+    .await;
 }
 
 pub(crate) async fn wait_for_shutdown(mut signal: watch::Receiver<bool>) {

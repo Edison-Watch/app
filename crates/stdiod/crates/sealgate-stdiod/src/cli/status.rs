@@ -68,14 +68,14 @@ pub fn run(_args: StatusArgs) -> Result<()> {
         }
     }
 
-    if !paths::profile_selected() {
-        if let Ok(names) = paths::profile_names() {
-            if !names.is_empty() {
-                println!(
-                    "Backend profiles: {} (use `status --profile <name>`)",
-                    names.join(", ")
-                );
-            }
+    if paths::profile_name().is_none() {
+        match paths::profile_names() {
+            Ok(names) if !names.is_empty() => println!(
+                "Backend profiles: {} (use `status --profile <name>`)",
+                names.join(", ")
+            ),
+            Ok(_) => {}
+            Err(error) => println!("Backend profiles: (unavailable: {error})"),
         }
     }
 

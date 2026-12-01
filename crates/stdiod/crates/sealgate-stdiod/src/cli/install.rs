@@ -89,11 +89,13 @@ fn purge_config(config_dir: &std::path::Path, keep_profiles: bool) -> Result<()>
             if entry.file_name() == paths::PROFILES_DIRECTORY {
                 continue;
             }
-            if entry.file_type()?.is_dir() {
-                std::fs::remove_dir_all(entry.path())?;
+            let path = entry.path();
+            let remove = if entry.file_type()?.is_dir() {
+                std::fs::remove_dir_all(&path)
             } else {
-                std::fs::remove_file(entry.path())?;
-            }
+                std::fs::remove_file(&path)
+            };
+            remove.with_context(|| format!("removing {}", path.display()))?;
         }
     } else if config_dir.exists() {
         std::fs::remove_dir_all(config_dir)

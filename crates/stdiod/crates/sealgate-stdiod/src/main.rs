@@ -122,17 +122,22 @@ fn open_daemon_log() -> Option<std::fs::File> {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
-    if cli.profile.is_some()
-        && !matches!(
-            cli.command,
-            Command::Login(_)
-                | Command::Logout(_)
-                | Command::Status(_)
-                | Command::KeepAwake(_)
-                | Command::Server(_)
-        )
-    {
-        anyhow::bail!("--profile is available for login, logout, status, keep-awake and server");
+    if let Some(profile) = &cli.profile {
+        match &cli.command {
+            Command::Login(_) => {}
+            Command::Logout(_)
+            | Command::Status(_)
+            | Command::KeepAwake(_)
+            | Command::Server(_) => {
+                let config = paths::profile_dir(profile)?.join("config.toml");
+                if !config.try_exists()? {
+                    anyhow::bail!("profile '{profile}' does not exist. Run `sealgate-stdiod login --profile {profile} --backend <url>`.");
+                }
+            }
+            _ => anyhow::bail!(
+                "--profile is available for login, logout, status, keep-awake and server"
+            ),
+        }
     }
     if let Some(path) = &cli.output_file {
         if let Err(e) = setup::stepio::redirect_output(path) {

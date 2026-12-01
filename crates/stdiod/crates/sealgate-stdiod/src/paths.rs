@@ -47,8 +47,8 @@ pub async fn with_profile<T>(profile: Option<String>, work: impl Future<Output =
     }
 }
 
-pub fn profile_selected() -> bool {
-    PROFILE.try_with(|_| ()).is_ok()
+pub fn profile_name() -> Option<String> {
+    PROFILE.try_with(Clone::clone).ok()
 }
 
 pub const PROFILES_DIRECTORY: &str = "profiles";
@@ -87,18 +87,18 @@ fn root_config_dir() -> Result<PathBuf> {
     Ok(home.join(".config").join("sealgate-stdiod"))
 }
 
-/// Returns `~/.config/sealgate-stdiod/`, creating the directory if it
-/// doesn't already exist.
+/// Returns the default config directory, or the selected named profile's
+/// directory under `profiles/`. Only the default directory is created here.
 ///
 /// We pin to `~/.config/` on every platform (including macOS, where the
 /// OS convention is `~/Library/Application Support/`) so the docs in
 /// ARCHITECTURE.md can name a single canonical path
 /// and so admins shelling into a user's machine know where to look.
 pub fn config_dir() -> Result<PathBuf> {
-    let mut dir = root_config_dir()?;
-    if let Ok(profile) = PROFILE.try_with(Clone::clone) {
-        dir = dir.join(PROFILES_DIRECTORY).join(profile);
+    if let Some(profile) = profile_name() {
+        return profile_dir(&profile);
     }
+    let dir = root_config_dir()?;
     std::fs::create_dir_all(&dir)?;
     Ok(dir)
 }

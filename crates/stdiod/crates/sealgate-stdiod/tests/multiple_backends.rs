@@ -113,6 +113,14 @@ async fn discovers_a_second_backend_without_replacing_the_first_session() {
         let mut default_ws = handshake(&default, "default-test-key").await;
 
         let config = home.0.join(".config/sealgate-stdiod");
+        let missing = cli(&home.0)
+            .args(["logout", "--profile", "missing"])
+            .output()
+            .await
+            .unwrap();
+        assert!(!missing.status.success());
+        assert!(!config.join("profiles/missing").exists());
+
         let default_state = config.join("state.json");
         let staging_state = config.join("profiles/staging/state.json");
         wait_for_state(&default_state, "connected", pid, &default).await;
