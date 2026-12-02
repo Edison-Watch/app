@@ -439,6 +439,23 @@ function stopExpirySweep(): void {
 
 const inFlightApprovals = new Set<string>()
 
+async function postApproval(pending: PendingApproval, command: 'approve' | 'deny', apiKey: string) {
+  const approvalUrl = getApprovalUrl(pending.reviewId)
+  if (!approvalUrl) throw new Error('Cannot construct approval URL')
+  return fetch(approvalUrl, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${apiKey}`
+    },
+    body: JSON.stringify(
+      pending.reviewId
+        ? { command }
+        : { session_id: pending.sessionId, kind: pending.kind, name: pending.name, command }
+    )
+  })
+}
+
 export async function handleApproval(
   approvalId: string,
   command: 'approve' | 'deny'
@@ -460,30 +477,13 @@ export async function handleApproval(
     return
   }
 
-  const approvalUrl = getApprovalUrl(pending.reviewId)
-  if (!approvalUrl) {
-    console.warn('[approval] Cannot construct approval URL')
-    return
-  }
-
   inFlightApprovals.add(approvalId)
   console.log(
     `[approval] Sending ${command} for ${pending.kind}:${pending.name} (session=${pending.sessionId.substring(0, 8)}...)`
   )
 
   try {
-    const response = await fetch(approvalUrl, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${apiKey}`
-      },
-      body: JSON.stringify(
-        pending.reviewId
-          ? { command }
-          : { session_id: pending.sessionId, kind: pending.kind, name: pending.name, command }
-      )
-    })
+    const response = await postApproval(pending, command, apiKey)
 
     if (!response.ok) {
       const errorText = await response.text()
@@ -608,19 +608,9 @@ export function showPendingApprovalsDialog(): void {
     // Send deny requests directly - we already cleared the map so
     // handleApproval would early-return.
     const apiKey = getCredentialsForEnv()?.apiKey
-    const approvalUrl = getApprovalUrl()
-    if (!apiKey || !approvalUrl) return
+    if (!apiKey) return
     for (const pending of remaining) {
-      fetch(approvalUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
-        body: JSON.stringify({
-          session_id: pending.sessionId,
-          kind: pending.kind,
-          name: pending.name,
-          command: 'deny'
-        })
-      })
+      postApproval(pending, 'deny', apiKey)
         .then((res) => {
           if (!res.ok)
             console.error(`[approval] Close-deny for ${pending.name} returned ${res.status}`)
