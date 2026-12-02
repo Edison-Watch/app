@@ -29,7 +29,7 @@ let desktopLoginRegistered = false
 const RECONNECT_DELAY_MS = 1000
 // Backend auto-denies a pending approval after SEALGATE_APPROVAL_TIMEOUT_S (default
 // 30s); a later click would act on an already-denied request, so expire locally to
-// match. Keep in sync with APPROVAL_TIMEOUT_MS in dialogs/approvalDialogView.ts.
+// match when a legacy notification omits its timeout.
 const APPROVAL_EXPIRY_MS = 30_000
 let expiryTimer: ReturnType<typeof setInterval> | null = null
 
@@ -81,6 +81,7 @@ export interface RiskInfo {
 
 export interface PendingApproval {
   id: string
+  reviewId?: string
   sessionId: string
   kind: 'tool' | 'resource' | 'prompt'
   name: string
@@ -89,6 +90,7 @@ export interface PendingApproval {
   /** Pretty-printed tool-call arguments, shown in an expandable details block. */
   argumentsPreview?: string
   timestamp: number
+  expiresAt: number
   agentName?: string
 }
 
@@ -101,6 +103,8 @@ export interface TrifectaEventData {
   arguments_preview?: string
   user_id?: string
   agent_name?: string
+  approval_review_id?: string
+  approval_timeout_s?: number
 }
 
 // References to windows managed by the caller (index.ts) - populated via initApprovalsHandler.
@@ -259,17 +263,23 @@ function handleTrifectaEvent(data: TrifectaEventData): void {
   const mainWindow = _getMainWindow()
   const approvalWindow = _getApprovalWindow()
   const { session_id, kind, name, reason, risk, arguments_preview, agent_name } = data
-  const approvalId = `${session_id}::${kind}::${name}::${Date.now()}`
+  const reviewId = data.approval_review_id
+  const timestamp = Date.now()
+  const timeoutMs = (data.approval_timeout_s ?? APPROVAL_EXPIRY_MS / 1000) * 1000
+  const approvalId = reviewId ? `review:${reviewId}` : `${session_id}::${kind}::${name}::${timestamp}`
+  if (pendingApprovals.has(approvalId)) return
 
   const pending: PendingApproval = {
     id: approvalId,
+    reviewId,
     sessionId: session_id,
     kind,
     name,
     reason,
     risk,
     argumentsPreview: arguments_preview,
-    timestamp: Date.now(),
+    timestamp,
+    expiresAt: timestamp + timeoutMs,
     agentName: agent_name
   }
   pendingApprovals.set(approvalId, pending)
@@ -287,6 +297,7 @@ function handleTrifectaEvent(data: TrifectaEventData): void {
       risk,
       argumentsPreview: arguments_preview,
       timestamp: pending.timestamp,
+      expiresAt: pending.expiresAt,
       agentName: agent_name,
       agentIconSvg: renderAgentIconSvg(agent_name)
     })
@@ -357,10 +368,14 @@ function handleRemoteApprovalDismiss(data: {
   session_id: string
   kind: string
   name: string
+  approval_review_id?: string
 }): void {
   const { session_id, kind, name } = data
   for (const [id, approval] of pendingApprovals) {
-    if (approval.sessionId === session_id && approval.kind === kind && approval.name === name) {
+    if (
+      approval.reviewId === data.approval_review_id &&
+      approval.sessionId === session_id && approval.kind === kind && approval.name === name
+    ) {
       pendingApprovals.delete(id)
       _onPendingChanged?.()
       const approvalWindow = _getApprovalWindow()
@@ -383,7 +398,7 @@ function sweepExpiredApprovals(): void {
   const now = Date.now()
   const expired: string[] = []
   for (const [id, approval] of pendingApprovals) {
-    if (now - approval.timestamp >= APPROVAL_EXPIRY_MS) {
+    if (now >= approval.expiresAt) {
       expired.push(id)
     }
   }
@@ -445,7 +460,7 @@ export async function handleApproval(
     return
   }
 
-  const approvalUrl = getApprovalUrl()
+  const approvalUrl = getApprovalUrl(pending.reviewId)
   if (!approvalUrl) {
     console.warn('[approval] Cannot construct approval URL')
     return
@@ -463,12 +478,11 @@ export async function handleApproval(
         'Content-Type': 'application/json',
         Authorization: `Bearer ${apiKey}`
       },
-      body: JSON.stringify({
-        session_id: pending.sessionId,
-        kind: pending.kind,
-        name: pending.name,
-        command
-      })
+      body: JSON.stringify(
+        pending.reviewId
+          ? { command }
+          : { session_id: pending.sessionId, kind: pending.kind, name: pending.name, command }
+      )
     })
 
     if (!response.ok) {

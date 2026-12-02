@@ -478,13 +478,14 @@ export function getReleasesBaseUrl(): string | null {
 export function getEventsUrl(apiKey: string): string | null {
   const baseUrl = getApiBaseUrl();
   if (!baseUrl) return null;
-  return `${baseUrl.replace(/\/$/, "")}/api/v1/events?api_key=${encodeURIComponent(apiKey)}&source=desktop`;
+  return `${baseUrl.replace(/\/$/, "")}/api/v1/events?api_key=${encodeURIComponent(apiKey)}&source=desktop&approval_reviews=true`;
 }
 
-export function getApprovalUrl(): string | null {
+export function getApprovalUrl(reviewId?: string): string | null {
   const baseUrl = getApiBaseUrl();
   if (!baseUrl) return null;
-  return `${baseUrl.replace(/\/$/, "")}/api/v1/approvals/action`;
+  const path = reviewId ? `review/${encodeURIComponent(reviewId)}` : "action";
+  return `${baseUrl.replace(/\/$/, "")}/api/v1/approvals/${path}`;
 }
 
 export function getMcpUrl(): string | null {
@@ -610,4 +611,3 @@ export async function checkClaudeCodeMcpConnection(): Promise<ClaudeCodeMcpStatu
     return "unknown";
   }
 }
-
