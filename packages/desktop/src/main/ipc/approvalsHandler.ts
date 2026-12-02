@@ -39,6 +39,14 @@ let expiryTimer: ReturnType<typeof setInterval> | null = null
 const APPROVAL_WINDOW_WIDTH = 500
 const APPROVAL_WINDOW_MIN_HEIGHT = 180
 const APPROVAL_WINDOW_MAX_HEIGHT = 680
+const readyApprovalWindows = new WeakSet<BrowserWindow>()
+
+function sendApprovalAdded(window: BrowserWindow, approval: PendingApproval): void {
+  window.webContents.send('approval:added', {
+    ...approval,
+    agentIconSvg: renderAgentIconSvg(approval.agentName)
+  })
+}
 
 // SSE connection status - exposed for tray menu
 let sseConnected = false
@@ -287,20 +295,8 @@ function handleTrifectaEvent(data: TrifectaEventData): void {
   startExpirySweep()
 
   // Notify approval window if open
-  if (isAlive(approvalWindow)) {
-    approvalWindow.webContents.send('approval:added', {
-      id: approvalId,
-      sessionId: session_id,
-      kind,
-      name,
-      reason,
-      risk,
-      argumentsPreview: arguments_preview,
-      timestamp: pending.timestamp,
-      expiresAt: pending.expiresAt,
-      agentName: agent_name,
-      agentIconSvg: renderAgentIconSvg(agent_name)
-    })
+  if (isAlive(approvalWindow) && readyApprovalWindows.has(approvalWindow)) {
+    sendApprovalAdded(approvalWindow, pending)
   }
 
   // Show native notification
@@ -580,10 +576,18 @@ export function showPendingApprovalsDialog(): void {
 
   const html = buildApprovalDialogHtml(approvals)
 
-  newApprovalWindow.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`)
   // Measure the real content height before first paint so the window opens at
   // the right size instead of flashing the provisional one.
   newApprovalWindow.webContents.once('did-finish-load', async () => {
+    // The renderer now listens for updates. Reconcile changes during its load.
+    const initialIds = new Set(approvals.map(({ id }) => id))
+    for (const id of initialIds) {
+      if (!pendingApprovals.has(id)) newApprovalWindow.webContents.send('approval:removed', id)
+    }
+    for (const approval of pendingApprovals.values()) {
+      if (!initialIds.has(approval.id)) sendApprovalAdded(newApprovalWindow, approval)
+    }
+    readyApprovalWindows.add(newApprovalWindow)
     try {
       const h = await newApprovalWindow.webContents.executeJavaScript(
         'document.documentElement.scrollHeight'
@@ -618,4 +622,5 @@ export function showPendingApprovalsDialog(): void {
         .catch((err) => console.error(`[approval] Failed to deny ${pending.name} on close:`, err))
     }
   })
+  newApprovalWindow.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`)
 }
