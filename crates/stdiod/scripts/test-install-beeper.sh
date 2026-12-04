@@ -240,11 +240,17 @@ check "uninstall removes the skill after the daemon is stopped" awk '
   /would run: sealgate-stdiod uninstall/ { stop = NR }
   /would run: sealgate-stdiod setup remove-skills/ { remove = NR }
   END { exit !(stop && remove && stop < remove) }' <<<"$out"
-: >"$log"
-HOME="$skills_home" XDG_CONFIG_HOME="$skills_home/.config" NO_COLOR=1 STUB_FAIL=1 STUB_LOG="$log" \
-  PATH="$skills_home/.local/bin:$PATH" bash "$SCRIPT" uninstall --yes </dev/null >/dev/null 2>&1; rc=$?
+: >"$log"; mkdir -p "$skills_home/.beeper-mcp-auth"
+out="$(HOME="$skills_home" XDG_CONFIG_HOME="$skills_home/.config" NO_COLOR=1 STUB_FAIL=1 STUB_LOG="$log" \
+  PATH="$skills_home/.local/bin:$PATH" bash "$SCRIPT" uninstall --yes </dev/null 2>&1)"; rc=$?
 check "a failed daemon uninstall fails the script and leaves the skill alone" \
-  bash -c '[ "$1" -ne 0 ] && ! grep -q remove-skills "$2"' _ "$rc" "$log"
+  bash -c '[ "$1" -ne 0 ] && ! grep -q remove-skills "$2" && grep -q "uninstall failed" <<<"$3"' _ "$rc" "$log" "$out"
+check "and still removes Beeper's SealGate sign-in" test ! -e "$skills_home/.beeper-mcp-auth"
+if ! command -v sealgate-stdiod >/dev/null 2>&1; then
+  out="$(HOME="$TMP/empty-home" NO_COLOR=1 bash "$SCRIPT" uninstall --yes </dev/null 2>&1)"
+  check "uninstall without sealgate-stdiod on PATH says what it skipped" \
+    grep -q 'not on PATH, so no daemon was stopped and no agent skill removed' <<<"$out"
+fi
 
 echo
 if [ "$FAILURES" -gt 0 ]; then echo "$FAILURES check(s) failed"; exit 1; fi

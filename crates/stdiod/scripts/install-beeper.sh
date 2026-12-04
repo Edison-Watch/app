@@ -2180,21 +2180,30 @@ cmd_mcp_url() { print_result; }
 
 cmd_uninstall() {
   confirm "withdraw the '$SERVER_NAME' request/server and remove the stdiod supervisor unit?" || die "aborted" ""
-  command -v sealgate-stdiod >/dev/null 2>&1 && {
+  local stop_failed=0
+  if command -v sealgate-stdiod >/dev/null 2>&1; then
     run sealgate-stdiod server remove "$SERVER_NAME" || true
-    run sealgate-stdiod uninstall \
-      || die "sealgate-stdiod uninstall failed (see above), so the daemon may still run" \
-             "fix the error above, then re-run: $PROG uninstall"
-    # Remove the skill after the daemon is stopped, so it cannot add it back.
-    # Best effort, and a no-op unless SealGate installed the skill.
-    run sealgate-stdiod setup remove-skills >&2 || true
-  }
+    # Remove the skill only once the daemon is stopped, so it cannot add it
+    # back. Best effort, and a no-op unless SealGate installed the skill.
+    if run sealgate-stdiod uninstall; then
+      run sealgate-stdiod setup remove-skills >&2 || true
+    else
+      stop_failed=1
+    fi
+  else
+    warn "sealgate-stdiod is not on PATH, so no daemon was stopped and no agent skill removed"
+    todo "if it is installed elsewhere, run '<path>/sealgate-stdiod uninstall', then '<path>/sealgate-stdiod setup remove-skills'"
+  fi
   # Beeper's MCP proxy keeps SealGate's sign-in to Beeper here. Useless without
-  # the daemon, and a stale one breaks the next install's approval.
+  # the daemon, and a stale one breaks the next install's approval. Removed
+  # even when the daemon did not stop, as before.
   if [ -e "$HOME/.beeper-mcp-auth" ]; then
     run rm -rf "$HOME/.beeper-mcp-auth"
     [ "$DRY_RUN" -eq 1 ] || ok "removed $HOME/.beeper-mcp-auth"
   fi
+  [ "$stop_failed" -eq 0 ] \
+    || die "sealgate-stdiod uninstall failed (see above): the daemon may still run, and its agent skill was left in place" \
+           "fix the error above, then re-run: $PROG uninstall"
   log "uninstall complete. Approved-server removal may need a dashboard/admin action; Beeper Desktop was left untouched."
 }
 

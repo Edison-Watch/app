@@ -1881,10 +1881,14 @@ begin
   begin
     if FileExists(DaemonExe()) then
     begin
-      Exec(DaemonExe(), 'uninstall', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+      if not Exec(DaemonExe(), 'uninstall', '', SW_HIDE, ewWaitUntilTerminated, ResultCode)
+        or (ResultCode <> 0) then
+        Log('sealgate-stdiod uninstall failed: ' + IntToStr(ResultCode));
       { Remove the agent skill once the daemon is stopped, so it cannot add
         it back, and before the files go: it runs npx from the bundled Node.
-        Best effort, and a no-op unless SealGate installed the skill. }
+        Best effort, and a no-op unless SealGate installed the skill. Run
+        even if the stop failed: a running daemon adds the skill only when
+        it starts, so the removal still holds until that. }
       if not Exec(DaemonExe(), 'setup remove-skills', '', SW_HIDE, ewWaitUntilTerminated, ResultCode)
         or (ResultCode <> 0) then
       begin

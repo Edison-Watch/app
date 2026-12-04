@@ -2179,21 +2179,30 @@ function Invoke-CmdPreauth {
 
 function Invoke-CmdUninstall {
     if (-not (Confirm-Action "withdraw the '$($script:SERVER_NAME)' request/server and remove the stdiod Scheduled Task?")) { Die 'aborted' '' }
+    $stopFailed = $false
     if (Test-Command 'sealgate-stdiod') {
         $null = Invoke-Live 'sealgate-stdiod' @('server', 'remove', $script:SERVER_NAME)
-        if ((Invoke-Live 'sealgate-stdiod' @('uninstall')) -ne 0) {
-            Die 'sealgate-stdiod uninstall failed (see above), so the daemon may still run' "fix the error above, then re-run: $($script:RERUN) uninstall"
+        # Remove the skill only once the daemon is stopped, so it cannot add
+        # it back. Best effort, and a no-op unless SealGate installed the skill.
+        if ((Invoke-Live 'sealgate-stdiod' @('uninstall')) -eq 0) {
+            $null = Invoke-Live 'sealgate-stdiod' @('setup', 'remove-skills')
+        } else {
+            $stopFailed = $true
         }
-        # Remove the skill after the daemon is stopped, so it cannot add it
-        # back. Best effort, and a no-op unless SealGate installed the skill.
-        $null = Invoke-Live 'sealgate-stdiod' @('setup', 'remove-skills')
+    } else {
+        Warn 'sealgate-stdiod is not on PATH, so no daemon was stopped and no agent skill removed'
+        Todo "if it is installed elsewhere, run '<path>\sealgate-stdiod.exe uninstall', then '<path>\sealgate-stdiod.exe setup remove-skills'"
     }
     # Beeper's MCP proxy keeps SealGate's sign-in to Beeper here. Useless
     # without the daemon, and a stale one breaks the next install's approval.
+    # Removed even when the daemon did not stop, as before.
     $auth = Join-Path $script:HOME_DIR '.beeper-mcp-auth'
     if (Test-Path $auth) {
         if ($script:DRY_RUN) { Info "would remove $auth" }
         else { Remove-Item -Path $auth -Recurse -Force -ErrorAction SilentlyContinue; Ok "removed $auth" }
+    }
+    if ($stopFailed) {
+        Die 'sealgate-stdiod uninstall failed (see above): the daemon may still run, and its agent skill was left in place' "fix the error above, then re-run: $($script:RERUN) uninstall"
     }
     Log 'uninstall complete. Approved-server removal may need a dashboard/admin action; Beeper Desktop was left untouched.'
 }

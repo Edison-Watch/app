@@ -31,7 +31,8 @@ The Finish page says so when sign-in was done. The uninstaller runs
 `sealgate-stdiod uninstall` first, so the daemon cannot add the skill back,
 then `sealgate-stdiod setup remove-skills` while the bundled Node is still
 there, then `uninstall --purge` if the person chose to remove the data. If the
-removal fails, it shows the command that removes the skill by hand.
+removal fails, an interactive uninstall shows the command that removes the
+skill by hand; a silent one only writes the failure to its log.
 
 CI builds it, installs it silently, checks and uninstalls it, and keeps the
 `.exe` as an artifact: the `installer-windows` job in
