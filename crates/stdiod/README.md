@@ -173,6 +173,7 @@ TLDR: `sealgate-stdiod --help` (and `sealgate-stdiod <command> --help` for any s
 | `server list` | With browser auth, list only approved stdio_tunnel servers bound to this exact client device. `--json` for raw output. Legacy API keys retain the compatibility listing flow. |
 | `server remove <name>` | With browser auth, withdraw your pending request by name. Approved server removal requires dashboard/admin action. Legacy API keys retain direct server deletion. |
 | `setup status` / `install-beeper` / `approve` / `register` | The Beeper setup steps, one per command, for the Windows installer and the install scripts: report Beeper's state, install Beeper's native build (Windows; the installer must be signed by Beeper), wait for Beeper's Allow, and register the `beeper` connector. `--json` prints one event per line; exit 0 = done, 2 = needs the person first, 3 = not on this platform. Source: `crates/sealgate-stdiod/src/setup/`. |
+| `setup install-skills` / `remove-skills` | Install SealGate's agent skill for the AI agents on this machine (exit 2 when none is found), or remove it if SealGate installed it. `install-skills --skip` records the opt-out instead; `--force` installs again. See [Agent skill](#agent-skill). |
 
 </details>
 
@@ -248,6 +249,7 @@ TLDR: the daemon keeps almost nothing durable - the backend is the source of tru
   server_envs.json                 # legacy-auth local server values (mode 0600)
   server_envs/<namespace>.json     # client-installation-isolated server values (mode 0600)
   state.json                       # default connection snapshot for the desktop tray
+  skills.json                      # the last agent skill install (daemon or setup command), or the opt-out; one per machine
   profiles/<name>/                 # named backend
     config.toml                    # backend URL and credentials (mode 0600)
     state.json                     # connection and child snapshot
@@ -261,6 +263,20 @@ TLDR: the daemon keeps almost nothing durable - the backend is the source of tru
 The supervisor unit lives at `~/Library/LaunchAgents/com.sealgate.stdiod.plist` on macOS (`KeepAlive=true`, `RunAtLoad=true`, no admin privileges needed). See [`ARCHITECTURE.md`](./ARCHITECTURE.md#persistence-and-survival) for Linux/Windows equivalents and the `state.json` schema.
 
 </details>
+
+## Agent skill
+
+SealGate publishes one agent skill, `sealgate-gateway` ([`Edison-Watch/sealgate-mcp`](https://github.com/Edison-Watch/sealgate-mcp/tree/main/skills/sealgate-gateway)), which tells an AI agent to route data integrations through the `sealgate` MCP server. The daemon installs it for the user's AI agents: on start (`run`), in the background and without delaying the tunnel, it runs
+
+```sh
+npx -y skills@1.10.1 add Edison-Watch/sealgate-mcp --skill sealgate-gateway -g -y
+```
+
+through the same Node lookup as its child servers. `-g` installs into the user-level skills folders (`~/.agents/skills/sealgate-gateway`, linked into the folders of agents that do not read that one, such as `~/.claude/skills`); `-y` never prompts and targets the agents the skills CLI detects. With no agent detected, `-y` would target every agent the CLI knows, so the daemon installs nothing unless one of Claude Code, Codex, Cursor, Gemini CLI, GitHub Copilot, Windsurf, Cline, OpenCode or Goose is present. It checks once per start: with none found, it tries again on a later start. Unless `DISABLE_TELEMETRY` or `DO_NOT_TRACK` is set, the skills CLI sends its anonymous install telemetry to skills.sh.
+
+After a successful install the daemon writes `skills.json` (source, skill and CLI version) and does not run it again until a release changes those. A failure (no Node, no network) is logged and retried on the next start. `sealgate-stdiod setup install-skills` does the same in the foreground; the install scripts run it at the end of `install`.
+
+To opt out: `SEALGATE_SKIP_SKILLS=1`, `sealgate-stdiod setup install-skills --skip` (kept in `skills.json`; a later `setup install-skills` turns the install back on), or `--no-skills` on the install scripts (they also honor `SEALGATE_SKIP_SKILLS`), which record it before they first start or restart the daemon. The Windows setup program has no switch for it: there, run `--skip` after setup, then `remove-skills` if the daemon has already installed the skill. `sealgate-stdiod setup remove-skills` removes the skill (`npx -y skills@1.10.1 remove sealgate-gateway -g -y`) if SealGate installed it; the scripts' `uninstall` and the Windows uninstaller run it after `sealgate-stdiod uninstall` has stopped the daemon, so the daemon cannot add it back. `sealgate-stdiod uninstall` does not remove the skill, because the desktop app runs it to stop the daemon on sign-out. A manual `remove-skills` while the daemon is still installed lasts only until the daemon next starts, unless `install-skills --skip` recorded the opt-out.
 
 ## Architecture
 

@@ -19,6 +19,9 @@ pub async fn run(args: RunArgs) -> Result<()> {
     #[cfg(windows)]
     crate::platform::windows::kill_children_on_exit();
     crate::proc::init_child_env().await;
+    // SealGate's agent skill, once per version and per machine (not per
+    // profile), off the connection path.
+    crate::setup::skills::start_in_background();
 
     let (shutdown, signal) = watch::channel(false);
     let mut sessions = tokio::task::JoinSet::new();
@@ -59,6 +62,9 @@ pub async fn run(args: RunArgs) -> Result<()> {
     };
 
     shutdown.send_replace(true);
+    // End the skills CLI with its whole tree, so it cannot write the skill
+    // after the daemon (and its lock) is gone.
+    crate::setup::skills::stop_in_flight().await;
     while let Some(result) = sessions.join_next().await {
         result?;
     }

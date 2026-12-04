@@ -37,6 +37,8 @@
 #      server (`sealgate-stdiod server add`, which requests admin approval).
 #   5. Prime the Beeper OAuth grant by driving one MCP handshake through the
 #      proxy, so the approval prompt fires now instead of at first daemon spawn.
+#   6. Install SealGate's agent skill for the AI agents on this machine
+#      (`sealgate-stdiod setup install-skills`; skip it with --no-skills).
 #
 # What still needs a human (each one printed with the exact action):
 #   A. Sign in to Beeper, enable MCP (Settings > Developers > MCP) so :23373
@@ -133,6 +135,14 @@ NO_OPEN=0            # pass through to `sealgate-stdiod login --no-open` for hea
 RELOGIN=0           # force a fresh `sealgate-stdiod login` even if already authorized
 NEW_DEVICE=0        # register as a new device instead of re-binding to this machine's record
 NO_PREAUTH=0        # skip the OAuth-grant priming step during install
+NO_SKILLS=0         # do not install SealGate's agent skill, and keep the daemon from it
+# SEALGATE_SKIP_SKILLS asks the same, read as the daemon reads it. The script
+# must still record it (record_skill_opt_out): the supervised daemon does not
+# inherit this environment.
+case "$(printf '%s' "${SEALGATE_SKIP_SKILLS:-}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')" in
+  ''|0|false) ;;
+  *) NO_SKILLS=1;;
+esac
 BEEPER_READY=0      # set by ensure_beeper_desktop when Beeper's client API answers
 PREAUTH_RETRIED=0   # prime_oauth_grant restarts Beeper and asks again at most once
 STDIOD_CONNECTED=0  # set by ensure_stdiod_supervised once the daemon registers
@@ -264,6 +274,7 @@ parse_flags() {
       # Implies --relogin: a new device record is pointless without a new login.
       --new-device)   NEW_DEVICE=1; RELOGIN=1; shift;;
       --no-preauth)   NO_PREAUTH=1; shift;;
+      --no-skills)    NO_SKILLS=1; shift;;
       --stdiod-tag)   needval $# "$1" "${2:-}"; STDIOD_TAG="$2"; shift 2;;
       --stdiod-prerelease) STDIOD_PRERELEASE=1; STDIOD_CHANNEL_SET=1; shift;;
       --stdiod-release)    STDIOD_PRERELEASE=0; STDIOD_CHANNEL_SET=1; shift;;
@@ -1826,6 +1837,57 @@ print_result() {
   fi
 }
 
+# SealGate's agent skill (sealgate-gateway), installed by the daemon for the
+# AI agents on this machine through the pinned skills.sh CLI. Best effort: on
+# a failure the daemon tries again when it next starts. --no-skills (or
+# SEALGATE_SKIP_SKILLS=1) records the opt-out instead, so the daemon skips it.
+ensure_agent_skill() {
+  step "SealGate agent skill"
+  if [ "$NO_SKILLS" -eq 1 ]; then
+    info "skipped (--no-skills): neither this script nor the daemon installs it"
+    return 0
+  fi
+  local has=0; stdiod_has_skills || has=$?
+  case "$has" in
+    0) ;;
+    127) warn "sealgate-stdiod is not on PATH, so the agent skill was not installed; the daemon installs it when it next starts"; return 0;;
+    *) warn "this sealgate-stdiod predates the agent skill, so it was not installed; update it: $PROG update"; return 0;;
+  esac
+  local rc
+  run sealgate-stdiod setup install-skills >&2 && rc=0 || rc=$?
+  case "$rc" in
+    0) info "skip it on this machine with: $PROG install --no-skills";;
+    2) ;;   # no AI agent found yet; the command said so
+    *) warn "could not install the agent skill now; the daemon tries again when it next starts";;
+  esac
+}
+
+# Record --no-skills before anything starts or restarts the daemon (install,
+# login, update): the daemon's start hook installs the skill, so an opt-out
+# written afterwards comes too late. Needs the new binary in place; a release
+# that cannot record it predates the hook too.
+record_skill_opt_out() {
+  [ "$NO_SKILLS" -eq 1 ] || return 0
+  local has=0; stdiod_has_skills || has=$?
+  case "$has" in
+    0) ;;
+    127) warn "could not record --no-skills: sealgate-stdiod is not on PATH; record it with: sealgate-stdiod setup install-skills --skip"; return 0;;
+    *) info "--no-skills: this sealgate-stdiod predates the agent skill and does not install it"; return 0;;
+  esac
+  run sealgate-stdiod setup install-skills --skip >&2 \
+    || warn "could not record --no-skills; to record it later: sealgate-stdiod setup install-skills --skip"
+}
+
+# Whether this sealgate-stdiod has the skill commands: 0 yes, 1 it predates
+# them, 127 it is not on PATH. Asked up front because an older one exits 2 for
+# the unknown subcommand, the same code as "no AI agent found". Dry runs
+# execute nothing, so they assume it does.
+stdiod_has_skills() {
+  [ "$DRY_RUN" -eq 1 ] && return 0
+  command -v sealgate-stdiod >/dev/null 2>&1 || return 127
+  sealgate-stdiod setup install-skills --help >/dev/null 2>&1 || return 1
+}
+
 # ===========================================================================
 # Subcommands
 # ===========================================================================
@@ -1839,6 +1901,7 @@ cmd_install() {
   # this machine. Registering the Beeper SERVER is different - that is the step
   # that only makes sense once Beeper actually works, so it is gated below.
   ensure_deps
+  record_skill_opt_out
   ensure_beeper_desktop
   ensure_stdiod_auth
   ensure_stdiod_supervised
@@ -1870,6 +1933,7 @@ cmd_install() {
       prime_oauth_grant
     fi
   fi
+  ensure_agent_skill
 
   printf '\n%s%s== SealGate side wired ==%s\n' "$C_BOLD" "$C_GREEN" "$C_RESET" >&2
   log "remaining human steps are printed above as 'action:' lines."
@@ -1910,7 +1974,12 @@ cmd_update() {
       "$owner" "$([ "$current" -eq 1 ] && printf false || printf true)"
   fi
   step "sealgate-stdiod ${installed:-?} installed; newest $(stdiod_channel_name): $want"
-  if [ "$current" -eq 1 ]; then ok "$(stdiod_current_line "$installed" "$want")"; return 0; fi
+  if [ "$current" -eq 1 ]; then
+    ok "$(stdiod_current_line "$installed" "$want")"
+    # The daemon is not restarted here, but its next start must see the opt-out.
+    [ "$CHECK_ONLY" -eq 1 ] || record_skill_opt_out
+    return 0
+  fi
   if [ "$CHECK_ONLY" -eq 1 ]; then
     warn "update available: ${installed:-?} -> $want"
     todo "$(stdiod_update_hint "$owner")"
@@ -1927,6 +1996,7 @@ cmd_update() {
   install_stdiod_prebuilt \
     || die "could not update sealgate-stdiod to $STDIOD_TARGET_TAG (see the warnings above); ${installed:-the old version} is still installed" \
            "retry, or pin a release with --stdiod-tag <tag> (list them: $PROG tags)"
+  record_skill_opt_out
   if restart_stdiod_if_supervised; then
     info "waiting up to ${CONNECT_WAIT}s for the daemon to reconnect"
     if wait_stdiod_connected "$CONNECT_WAIT"; then
@@ -1956,6 +2026,19 @@ doctor_stdiod_version() {
   else
     warn "sealgate-stdiod ${installed:-?} is outdated: newest $(stdiod_channel_name) is $want"
     todo "$(stdiod_update_hint "$owner")"
+  fi
+}
+
+# One doctor line on SealGate's agent skill, read from the daemon's record of
+# it (skills.json next to config.toml). Informational, never fails doctor.
+doctor_agent_skill() {
+  local f; f="$(dirname "$(stdiod_config)")/skills.json"
+  if grep -q '"skip": true' "$f" 2>/dev/null; then
+    info "SealGate agent skill: skipped (--no-skills)"
+  elif grep -q '"installed"' "$f" 2>/dev/null; then
+    ok "SealGate agent skill installed"
+  else
+    info "SealGate agent skill not installed yet: the daemon installs it on start once an AI agent is present (or run: sealgate-stdiod setup install-skills)"
   fi
 }
 
@@ -1998,6 +2081,7 @@ cmd_doctor() {
       *) warn "sealgate-stdiod status failed (exit $st)"; allgood=0;;
     esac
     doctor_stdiod_version
+    doctor_agent_skill
   fi
   # Only meaningful once the credential works: server_registered lists servers
   # over the same API, so with a dead credential it fails for auth reasons and
@@ -2096,16 +2180,30 @@ cmd_mcp_url() { print_result; }
 
 cmd_uninstall() {
   confirm "withdraw the '$SERVER_NAME' request/server and remove the stdiod supervisor unit?" || die "aborted" ""
-  command -v sealgate-stdiod >/dev/null 2>&1 && {
+  local stop_failed=0
+  if command -v sealgate-stdiod >/dev/null 2>&1; then
     run sealgate-stdiod server remove "$SERVER_NAME" || true
-    run sealgate-stdiod uninstall
-  }
+    # Remove the skill only once the daemon is stopped, so it cannot add it
+    # back. Best effort, and a no-op unless SealGate installed the skill.
+    if run sealgate-stdiod uninstall; then
+      run sealgate-stdiod setup remove-skills >&2 || true
+    else
+      stop_failed=1
+    fi
+  else
+    warn "sealgate-stdiod is not on PATH, so no daemon was stopped and no agent skill removed"
+    todo "if it is installed elsewhere, run '<path>/sealgate-stdiod uninstall', then '<path>/sealgate-stdiod setup remove-skills'"
+  fi
   # Beeper's MCP proxy keeps SealGate's sign-in to Beeper here. Useless without
-  # the daemon, and a stale one breaks the next install's approval.
+  # the daemon, and a stale one breaks the next install's approval. Removed
+  # even when the daemon did not stop, as before.
   if [ -e "$HOME/.beeper-mcp-auth" ]; then
     run rm -rf "$HOME/.beeper-mcp-auth"
     [ "$DRY_RUN" -eq 1 ] || ok "removed $HOME/.beeper-mcp-auth"
   fi
+  [ "$stop_failed" -eq 0 ] \
+    || die "sealgate-stdiod uninstall failed (see above): the daemon may still run, and its agent skill was left in place" \
+           "fix the error above, then re-run: $PROG uninstall"
   log "uninstall complete. Approved-server removal may need a dashboard/admin action; Beeper Desktop was left untouched."
 }
 
@@ -2166,6 +2264,13 @@ Common flags (also settable as UPPER_SNAKE env vars):
                        before falling back to the manual steps (BEEPER_WAIT,
                        default $BEEPER_WAIT; 0 skips the wait)
   --no-preauth         Skip OAuth priming during install (prompt then fires at first spawn)
+  --no-skills          Do not install SealGate's agent skill (sealgate-gateway) for the
+                       AI agents on this machine, and keep the daemon from installing it
+                       (SEALGATE_SKIP_SKILLS=1 does the same; 'update' records it too).
+                       It is recorded before the daemon starts. Without it, the daemon runs
+                       'npx skills@<pinned> add Edison-Watch/sealgate-mcp', which sends
+                       skills.sh its anonymous install telemetry unless DISABLE_TELEMETRY
+                       or DO_NOT_TRACK is set.
   --no-open            Headless device auth: print the approval URL, do not open a browser
   --relogin            Force a fresh device authorization even if already authorized
   --new-device         Register as a NEW device instead of re-binding to the one
@@ -2240,7 +2345,7 @@ EOF
 subcmd_help() {
   case "$1" in
     install)  log "install - wire the SealGate side and print remaining human steps. Idempotent; safe to re-run."
-              log "  optional: --sg-backend, --no-open, --install-deps, --yes, --dry-run, --no-preauth, --oauth-wait,"
+              log "  optional: --sg-backend, --no-open, --install-deps, --yes, --dry-run, --no-preauth, --no-skills, --oauth-wait,"
               log "            --stdiod-tag <tag>, --from-source (build the daemon instead of downloading it).";;
     preauth)  log "preauth - drive one MCP handshake through 'npx $MCP_PKG' so Beeper raises its"
               log "  approve/deny prompt and caches the OAuth grant. Idempotent; optional --oauth-wait.";;

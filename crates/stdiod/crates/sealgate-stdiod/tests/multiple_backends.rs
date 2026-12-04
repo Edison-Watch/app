@@ -30,6 +30,9 @@ fn cli(home: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_sealgate-stdiod"));
     command
         .env("HOME", home)
+        // The daemon would otherwise install the agent skill for any agent
+        // that CLAUDE_CONFIG_DIR, CODEX_HOME or XDG_CONFIG_HOME points at.
+        .env("SEALGATE_SKIP_SKILLS", "1")
         .env_remove("SEALGATE_BACKEND_URL")
         .env_remove("SEALGATE_API_KEY")
         .env_remove("SEALGATE_DEVICE_ID")

@@ -42,6 +42,8 @@
        server ('sealgate-stdiod server add', which requests admin approval).
     5. Prime the Beeper OAuth grant by driving one MCP handshake through the
        proxy, so the approval prompt fires now instead of at first daemon spawn.
+    6. Install SealGate's agent skill for the AI agents on this PC
+       ('sealgate-stdiod setup install-skills'; skip it with --no-skills).
 
   What still needs a human (each one printed with the exact action):
     A. Sign in to Beeper, enable MCP (Settings > Developers > MCP) so :23373
@@ -141,6 +143,10 @@ $script:NO_OPEN = $false
 $script:RELOGIN = $false
 $script:NEW_DEVICE = $false
 $script:NO_PREAUTH = $false
+# SEALGATE_SKIP_SKILLS asks the same as --no-skills, read as the daemon reads
+# it. The script must still record it (Save-SkillOptOut): the supervised
+# daemon does not inherit this environment.
+$script:NO_SKILLS = [bool]$env:SEALGATE_SKIP_SKILLS -and (@('', '0', 'false') -notcontains $env:SEALGATE_SKIP_SKILLS.Trim().ToLower())
 $script:BEEPER_READY = $false
 $script:STDIOD_CONNECTED = $false
 $script:MCP_ENDPOINT = ''
@@ -303,6 +309,7 @@ function Parse-Flags([string[]]$List) {
             '--relogin' { $script:RELOGIN = $true }
             '--new-device' { $script:NEW_DEVICE = $true; $script:RELOGIN = $true }
             '--no-preauth' { $script:NO_PREAUTH = $true }
+            '--no-skills' { $script:NO_SKILLS = $true }
             '--stdiod-tag' { $script:STDIOD_TAG = Get-FlagValue $List $i $a; $n = 2 }
             '--stdiod-prerelease' { $script:STDIOD_PRERELEASE = $true; $script:STDIOD_CHANNEL_SET = $true }
             '--stdiod-release' { $script:STDIOD_PRERELEASE = $false; $script:STDIOD_CHANNEL_SET = $true }
@@ -1921,6 +1928,56 @@ function Write-Result {
     }
 }
 
+# SealGate's agent skill (sealgate-gateway), installed by the daemon for the
+# AI agents on this PC through the pinned skills.sh CLI. Best effort: on a
+# failure the daemon tries again when it next starts. --no-skills (or
+# SEALGATE_SKIP_SKILLS=1) records the opt-out instead, so the daemon skips it.
+function Ensure-AgentSkill {
+    Step 'SealGate agent skill'
+    if ($script:NO_SKILLS) { Info 'skipped (--no-skills): neither this script nor the daemon installs it'; return }
+    switch (Test-StdiodHasSkills) {
+        'missing' { Warn 'sealgate-stdiod is not on PATH, so the agent skill was not installed; the daemon installs it when it next starts'; return }
+        'old' { Warn "this sealgate-stdiod predates the agent skill, so it was not installed; update it: $($script:RERUN) update"; return }
+    }
+    $rc = Invoke-Live 'sealgate-stdiod' @('setup', 'install-skills')
+    switch ($rc) {
+        0 { Info "skip it on this PC with: $($script:RERUN) install --no-skills" }
+        2 { }
+        default { Warn 'could not install the agent skill now; the daemon tries again when it next starts' }
+    }
+}
+
+# Record --no-skills before anything starts or restarts the daemon (install,
+# login, update): the daemon's start hook installs the skill, so an opt-out
+# written afterwards comes too late. Needs the new exe in place; a release
+# that cannot record it predates the hook too.
+function Save-SkillOptOut {
+    if (-not $script:NO_SKILLS) { return }
+    switch (Test-StdiodHasSkills) {
+        'missing' { Warn 'could not record --no-skills: sealgate-stdiod is not on PATH; record it with: sealgate-stdiod setup install-skills --skip'; return }
+        'old' { Info '--no-skills: this sealgate-stdiod predates the agent skill and does not install it'; return }
+    }
+    $rc = Invoke-Live 'sealgate-stdiod' @('setup', 'install-skills', '--skip')
+    if ($rc -ne 0) { Warn 'could not record --no-skills; to record it later: sealgate-stdiod setup install-skills --skip' }
+}
+
+# Whether this sealgate-stdiod has the skill commands: 'yes', 'old' (it
+# predates them) or 'missing' (not on PATH). Asked up front because an older
+# one exits 2 for the unknown subcommand, the same code as "no AI agent
+# found". Dry runs execute nothing, so they assume it does.
+function Test-StdiodHasSkills {
+    if ($script:DRY_RUN) { return 'yes' }
+    if (-not (Test-Command 'sealgate-stdiod')) { return 'missing' }
+    $eap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $null = & sealgate-stdiod setup install-skills --help 2>&1
+        if ($LASTEXITCODE -eq 0) { return 'yes' } else { return 'old' }
+    } finally {
+        $ErrorActionPreference = $eap
+    }
+}
+
 # ===========================================================================
 # Subcommands
 # ===========================================================================
@@ -1928,6 +1985,7 @@ function Invoke-CmdInstall {
     # Assume yes for this command only, unless --yes or --interactive spoke.
     if (-not $script:YES_SET) { $script:ASSUME_YES = $true }
     Ensure-Deps
+    Save-SkillOptOut
     Ensure-BeeperDesktop
     Ensure-StdiodAuth
     Ensure-StdiodSupervised
@@ -1949,6 +2007,7 @@ function Invoke-CmdInstall {
             Invoke-PrimeOauthGrant
         }
     }
+    Ensure-AgentSkill
     Write-Diag ''
     Write-Diag '== SealGate side wired ==' 'Green'
     Log "remaining human steps are printed above as 'action:' lines."
@@ -1985,7 +2044,12 @@ function Invoke-CmdUpdate {
         Write-Output (ConvertTo-Json -InputObject $obj -Compress)
     }
     Step "sealgate-stdiod $shown installed; newest $(Get-StdiodChannelName): $want"
-    if ($current) { Ok (Get-StdiodCurrentLine $installed $want); return }
+    if ($current) {
+        Ok (Get-StdiodCurrentLine $installed $want)
+        # The daemon is not restarted here, but its next start must see the opt-out.
+        if (-not $script:CHECK_ONLY) { Save-SkillOptOut }
+        return
+    }
     if ($script:CHECK_ONLY) {
         Warn "update available: $shown -> $want"
         Todo (Get-StdiodUpdateHint $owner)
@@ -1998,6 +2062,7 @@ function Invoke-CmdUpdate {
     if (-not (Install-StdiodPrebuilt)) {
         Die "could not update sealgate-stdiod to $($script:STDIOD_TARGET_TAG) (see the warnings above); $shown is still installed" "retry, or pin a release with --stdiod-tag <tag> (list them: $($script:RERUN) tags)"
     }
+    Save-SkillOptOut
     if (Restart-StdiodIfSupervised) {
         Info "waiting up to $($script:CONNECT_WAIT)s for the daemon to reconnect"
         if (Wait-StdiodConnected $script:CONNECT_WAIT) { Ok "daemon reconnected on $want" }
@@ -2021,6 +2086,16 @@ function Show-DoctorStdiodVersion {
         Warn "sealgate-stdiod $shown is outdated: newest $(Get-StdiodChannelName) is $want"
         Todo (Get-StdiodUpdateHint $owner)
     }
+}
+
+# One doctor line on SealGate's agent skill, read from the daemon's record of
+# it (skills.json next to config.toml). Informational, never fails doctor.
+function Show-DoctorAgentSkill {
+    $f = Join-Path (Split-Path -Parent (Get-StdiodConfigPath)) 'skills.json'
+    $body = if (Test-Path $f) { Get-Content -Path $f -Raw -ErrorAction SilentlyContinue } else { '' }
+    if ($body -match '"skip": true') { Info 'SealGate agent skill: skipped (--no-skills)' }
+    elseif ($body -match '"installed"') { Ok 'SealGate agent skill installed' }
+    else { Info 'SealGate agent skill not installed yet: the daemon installs it on start once an AI agent is present (or run: sealgate-stdiod setup install-skills)' }
 }
 
 function Invoke-CmdDoctor {
@@ -2054,6 +2129,7 @@ function Invoke-CmdDoctor {
             default { Warn "sealgate-stdiod status failed (exit $($script:LastRc))"; $allgood = $false }
         }
         Show-DoctorStdiodVersion
+        Show-DoctorAgentSkill
     }
     if ($cred -eq 'live') {
         if (Test-ServerRegistered $script:SERVER_NAME) { Ok "server '$($script:SERVER_NAME)' approved on this device" }
@@ -2103,16 +2179,30 @@ function Invoke-CmdPreauth {
 
 function Invoke-CmdUninstall {
     if (-not (Confirm-Action "withdraw the '$($script:SERVER_NAME)' request/server and remove the stdiod Scheduled Task?")) { Die 'aborted' '' }
+    $stopFailed = $false
     if (Test-Command 'sealgate-stdiod') {
         $null = Invoke-Live 'sealgate-stdiod' @('server', 'remove', $script:SERVER_NAME)
-        $null = Invoke-Live 'sealgate-stdiod' @('uninstall')
+        # Remove the skill only once the daemon is stopped, so it cannot add
+        # it back. Best effort, and a no-op unless SealGate installed the skill.
+        if ((Invoke-Live 'sealgate-stdiod' @('uninstall')) -eq 0) {
+            $null = Invoke-Live 'sealgate-stdiod' @('setup', 'remove-skills')
+        } else {
+            $stopFailed = $true
+        }
+    } else {
+        Warn 'sealgate-stdiod is not on PATH, so no daemon was stopped and no agent skill removed'
+        Todo "if it is installed elsewhere, run '<path>\sealgate-stdiod.exe uninstall', then '<path>\sealgate-stdiod.exe setup remove-skills'"
     }
     # Beeper's MCP proxy keeps SealGate's sign-in to Beeper here. Useless
     # without the daemon, and a stale one breaks the next install's approval.
+    # Removed even when the daemon did not stop, as before.
     $auth = Join-Path $script:HOME_DIR '.beeper-mcp-auth'
     if (Test-Path $auth) {
         if ($script:DRY_RUN) { Info "would remove $auth" }
         else { Remove-Item -Path $auth -Recurse -Force -ErrorAction SilentlyContinue; Ok "removed $auth" }
+    }
+    if ($stopFailed) {
+        Die 'sealgate-stdiod uninstall failed (see above): the daemon may still run, and its agent skill was left in place' "fix the error above, then re-run: $($script:RERUN) uninstall"
     }
     Log 'uninstall complete. Approved-server removal may need a dashboard/admin action; Beeper Desktop was left untouched.'
 }
@@ -2163,6 +2253,11 @@ one-liner takes options):
   --oauth-wait SECS    How long to wait for the Beeper OAuth approval (OAUTH_WAIT, default $($script:OAUTH_WAIT))
   --beeper-wait SECS   After opening Beeper, how long to wait for its client API (BEEPER_WAIT, default $($script:BEEPER_WAIT))
   --no-preauth         Skip OAuth priming during install (prompt then fires at first spawn)
+  --no-skills          Do not install SealGate's agent skill (sealgate-gateway) for the AI agents
+                       on this PC, and keep the daemon from installing it (SEALGATE_SKIP_SKILLS=1
+                       does the same; 'update' records it too). Without it, the daemon runs
+                       'npx skills@<pinned> add Edison-Watch/sealgate-mcp', which sends skills.sh
+                       its anonymous install telemetry unless DISABLE_TELEMETRY or DO_NOT_TRACK is set.
   --no-open            Headless device auth: print the approval URL, do not open a browser
   --relogin            Force a fresh device authorization even if already authorized
   --new-device         Register as a NEW device instead of re-binding this machine's record. Implies --relogin.
@@ -2204,7 +2299,7 @@ Exit codes: 0 ok, 1 error (message + fix printed), 10 'update --check' found an 
 
 function Show-SubcommandHelp([string]$Cmd) {
     switch ($Cmd) {
-        'install' { Log 'install - wire the SealGate side and print remaining human steps. Idempotent; safe to re-run.'; Log '  optional: --sg-backend, --no-open, --install-deps, --yes, --dry-run, --no-preauth, --oauth-wait, --stdiod-tag <tag>' }
+        'install' { Log 'install - wire the SealGate side and print remaining human steps. Idempotent; safe to re-run.'; Log '  optional: --sg-backend, --no-open, --install-deps, --yes, --dry-run, --no-preauth, --no-skills, --oauth-wait, --stdiod-tag <tag>' }
         'preauth' { Log "preauth - drive one MCP handshake through 'npx $($script:MCP_PKG)' so Beeper raises its approve/deny prompt and caches the OAuth grant. Idempotent; optional --oauth-wait." }
         'mcp-url' { Log 'mcp-url - print the gateway URL + client snippet. pass --sg-api-key for a ready-to-run snippet. supports --json.' }
         'update' { Log 'update - bring sealgate-stdiod to the newest release on its channel and restart it. Only replaces the exe this script (or the setup program) installed; one from the desktop app updates with the app.'; Log '  optional: --check (report only, exit 10 if outdated), --json, --stdiod-tag <tag>, --stdiod-release / --stdiod-prerelease, --dry-run' }

@@ -83,8 +83,11 @@ cat >"$FAKE_HOME/.local/bin/sealgate-stdiod" <<'EOF'
 case "$1" in
   --version) echo "sealgate-stdiod ${STUB_VERSION:-0.0.1}";;
   status)    exit 4;;
-  *)         exit 0;;
+  setup)     [ -z "${STUB_OLD:-}" ] || exit 2;;  # a release before the skill commands
+  uninstall) [ -z "${STUB_FAIL:-}" ] || exit 1;;
 esac
+[ -z "${STUB_LOG:-}" ] || echo "$*" >>"$STUB_LOG"
+exit 0
 EOF
 chmod +x "$FAKE_HOME/.local/bin/sealgate-stdiod"
 upd() {
@@ -183,7 +186,7 @@ src_home() {
     >"$bin/sealgate-stdiod"
   chmod +x "$bin/sealgate-stdiod"
   HOME="$home" XDG_CONFIG_HOME="$home/.config" NO_COLOR=1 PATH="$bin:$PATH" \
-    bash "$SCRIPT" install --from-source --dry-run --sg-backend https://127.0.0.1:9 </dev/null 2>&1
+    bash "$SCRIPT" install --from-source --dry-run --sg-backend https://127.0.0.1:9 "${@:3}" </dev/null 2>&1
 }
 out="$(src_home cargo .cargo/bin)"
 check "install --from-source rebuilds a cargo-built daemon that is already installed" \
@@ -191,6 +194,63 @@ check "install --from-source rebuilds a cargo-built daemon that is already insta
 out="$(src_home oneliner .local/bin)"
 check "install --from-source leaves the one-liner's daemon alone" \
   grep -q 'oneliner install; --from-source only rebuilds a cargo-built daemon' <<<"$out"
+
+echo "== agent skill opt-out (dry-run, a cargo-built daemon so nothing is downloaded)"
+# The daemon installs the skill when it starts, so --no-skills must be on disk
+# before the first command that starts it: login (a daemon waiting for one) or
+# install. The environment variable has to be recorded the same way, since the
+# supervised daemon does not inherit it.
+order_ok() {
+  awk '/would run: sealgate-stdiod setup install-skills --skip/ { skip = NR }
+       /would run: sealgate-stdiod (login|install)( |$)/ { if (!first) first = NR }
+       END { exit !(skip && first && skip < first) }' <<<"$1"
+}
+out="$(src_home cargo .cargo/bin --no-skills)"
+check "--no-skills is recorded before the daemon is logged in or started" order_ok "$out"
+check "and the closing step does not install the skill" grep -q 'skipped (--no-skills)' <<<"$out"
+out="$(SEALGATE_SKIP_SKILLS=1 src_home cargo .cargo/bin)"
+check "SEALGATE_SKIP_SKILLS=1 is recorded the same way" order_ok "$out"
+out="$(SEALGATE_SKIP_SKILLS=0 src_home cargo .cargo/bin)"
+check "SEALGATE_SKIP_SKILLS=0 does not opt out" \
+  bash -c '! grep -q "install-skills --skip" <<<"$1" && grep -q "would run: sealgate-stdiod setup install-skills$" <<<"$1"' _ "$out"
+
+# update records the opt-out even when the daemon is current (it is not
+# restarted, but its next start reads it); --check stays read-only.
+# A home of its own: the checks above left a desktop app's unit in FAKE_HOME.
+skills_home="$TMP/skills-home"
+mkdir -p "$skills_home/.local/bin"
+cp "$FAKE_HOME/.local/bin/sealgate-stdiod" "$skills_home/.local/bin/"
+upd() {
+  HOME="$skills_home" XDG_CONFIG_HOME="$skills_home/.config" \
+    NO_COLOR=1 bash "$SCRIPT" update --stdiod-tag v0.6.23 "$@"
+}
+log="$TMP/stub-calls"
+: >"$log"; STUB_LOG="$log" STUB_VERSION=0.6.23 upd --no-skills >/dev/null 2>&1
+check "update --no-skills records the opt-out on a current daemon" grep -qx 'setup install-skills --skip' "$log"
+: >"$log"; STUB_LOG="$log" STUB_VERSION=0.6.23 upd --no-skills --check >/dev/null 2>&1
+check "update --check --no-skills records nothing" bash -c '! grep -q install-skills "$1"' _ "$log"
+out="$(STUB_OLD=1 STUB_VERSION=0.6.23 upd --no-skills 2>&1)"
+check "a daemon without the skill commands is named, not taken for a failure" \
+  grep -q 'predates the agent skill and does not install it' <<<"$out"
+
+# Uninstall stops the daemon before removing the skill, so it cannot add it back.
+out="$(HOME="$skills_home" XDG_CONFIG_HOME="$skills_home/.config" NO_COLOR=1 \
+  PATH="$skills_home/.local/bin:$PATH" bash "$SCRIPT" uninstall --dry-run --yes </dev/null 2>&1)"
+check "uninstall removes the skill after the daemon is stopped" awk '
+  /would run: sealgate-stdiod uninstall/ { stop = NR }
+  /would run: sealgate-stdiod setup remove-skills/ { remove = NR }
+  END { exit !(stop && remove && stop < remove) }' <<<"$out"
+: >"$log"; mkdir -p "$skills_home/.beeper-mcp-auth"
+out="$(HOME="$skills_home" XDG_CONFIG_HOME="$skills_home/.config" NO_COLOR=1 STUB_FAIL=1 STUB_LOG="$log" \
+  PATH="$skills_home/.local/bin:$PATH" bash "$SCRIPT" uninstall --yes </dev/null 2>&1)"; rc=$?
+check "a failed daemon uninstall fails the script and leaves the skill alone" \
+  bash -c '[ "$1" -ne 0 ] && ! grep -q remove-skills "$2" && grep -q "uninstall failed" <<<"$3"' _ "$rc" "$log" "$out"
+check "and still removes Beeper's SealGate sign-in" test ! -e "$skills_home/.beeper-mcp-auth"
+if ! command -v sealgate-stdiod >/dev/null 2>&1; then
+  out="$(HOME="$TMP/empty-home" NO_COLOR=1 bash "$SCRIPT" uninstall --yes </dev/null 2>&1)"
+  check "uninstall without sealgate-stdiod on PATH says what it skipped" \
+    grep -q 'not on PATH, so no daemon was stopped and no agent skill removed' <<<"$out"
+fi
 
 echo
 if [ "$FAILURES" -gt 0 ]; then echo "$FAILURES check(s) failed"; exit 1; fi

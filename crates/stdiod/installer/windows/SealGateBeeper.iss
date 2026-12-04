@@ -1308,6 +1308,13 @@ begin
       'Beeper is not connected yet because a step was skipped. Run SealGate for ' +
       'Beeper Setup again to finish.';
   end;
+  { Signed in, the daemon runs and installs SealGate's agent skill on its own
+    (sealgate-stdiod setup install-skills) when it finds an AI agent. }
+  if SignInDone then
+    WizardForm.FinishedLabel.Caption := WizardForm.FinishedLabel.Caption +
+      ' When SealGate finds an AI agent on this PC, it adds its skill to it, ' +
+      'which sends skills.sh anonymous telemetry. To stop: sealgate-stdiod ' +
+      'setup install-skills --skip, then setup remove-skills.';
   for I := RowSummary to RowSummary + 3 do
   begin
     case I - RowSummary of
@@ -1868,16 +1875,36 @@ end;
   what the person chose. }
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
-  Params: String;
   ResultCode: Integer;
 begin
   if CurUninstallStep = usUninstall then
   begin
-    Params := 'uninstall';
-    if UninstallData then
-      Params := 'uninstall --purge';
     if FileExists(DaemonExe()) then
-      Exec(DaemonExe(), Params, '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    begin
+      if not Exec(DaemonExe(), 'uninstall', '', SW_HIDE, ewWaitUntilTerminated, ResultCode)
+        or (ResultCode <> 0) then
+        Log('sealgate-stdiod uninstall failed: ' + IntToStr(ResultCode));
+      { Remove the agent skill once the daemon is stopped, so it cannot add
+        it back, and before the files go: it runs npx from the bundled Node.
+        Best effort, and a no-op unless SealGate installed the skill. Run
+        even if the stop failed: a running daemon adds the skill only when
+        it starts, so the removal still holds until that. }
+      if not Exec(DaemonExe(), 'setup remove-skills', '', SW_HIDE, ewWaitUntilTerminated, ResultCode)
+        or (ResultCode <> 0) then
+      begin
+        { The program goes next, so its record of the skill cannot help a
+          later removal: name the command that removes it by hand. }
+        Log('setup remove-skills failed: ' + IntToStr(ResultCode));
+        if not UninstallSilent() then
+          MsgBox('SealGate could not remove its skill from your AI agents. ' +
+            'To remove it yourself, run:' + #13#10#13#10 +
+            'npx -y skills@1.10.1 remove sealgate-gateway -g -y', mbInformation, MB_OK);
+      end;
+      { After the removal: --purge deletes the record of what it installed.
+        A second uninstall is harmless. }
+      if UninstallData then
+        Exec(DaemonExe(), 'uninstall --purge', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    end;
     if UninstallData then
     begin
       { Beeper's MCP proxy keeps SealGate's sign-in to Beeper here. }
