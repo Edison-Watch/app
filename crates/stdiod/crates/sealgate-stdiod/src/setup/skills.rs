@@ -213,8 +213,12 @@ fn agents_here() -> Vec<&'static str> {
     }
 }
 
+/// One record and lock per user: the skill is user-global, so they never
+/// follow a backend profile, which the daemon's spawned task would not see.
 fn stamp_file() -> Result<PathBuf> {
-    Ok(crate::paths::config_dir()?.join("skills.json"))
+    let dir = crate::paths::root_config_dir()?;
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir.join("skills.json"))
 }
 
 /// The lock that keeps the daemon and a setup command from running the CLI

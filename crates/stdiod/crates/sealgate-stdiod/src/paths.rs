@@ -81,7 +81,9 @@ pub fn profile_names() -> Result<Vec<String>> {
     Ok(names)
 }
 
-fn root_config_dir() -> Result<PathBuf> {
+/// The default config directory whatever profile is selected, for state
+/// that belongs to the user rather than to one backend (the agent skill).
+pub(crate) fn root_config_dir() -> Result<PathBuf> {
     let home =
         dirs::home_dir().ok_or_else(|| anyhow!("could not resolve home dir; HOME not set?"))?;
     Ok(home.join(".config").join("sealgate-stdiod"))
