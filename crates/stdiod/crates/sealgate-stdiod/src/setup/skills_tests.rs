@@ -267,16 +267,17 @@ fn the_copies_of_the_pinned_cli_match() {
 }
 
 /// A command run under a backend profile and the daemon's spawned install
-/// task (which sees no profile) share one record and one lock.
+/// task (which sees no profile) share one record and one lock. Resolves
+/// paths only, so the test creates nothing in the real home.
 #[tokio::test]
 async fn the_record_does_not_follow_a_profile() {
-    let daemon = stamp_file().unwrap();
+    let daemon = stamp_path().unwrap();
     let profiled = crate::paths::with_profile(Some("staging".into()), async {
         assert!(crate::paths::profile_name().is_some());
-        stamp_file().unwrap()
+        stamp_path().unwrap()
     })
     .await;
     assert_eq!(profiled, daemon);
-    let spawned = tokio::spawn(async { stamp_file().unwrap() }).await.unwrap();
+    let spawned = tokio::spawn(async { stamp_path().unwrap() }).await.unwrap();
     assert_eq!(spawned, daemon);
 }

@@ -215,10 +215,18 @@ fn agents_here() -> Vec<&'static str> {
 
 /// One record and lock per user: the skill is user-global, so they never
 /// follow a backend profile, which the daemon's spawned task would not see.
+/// Only resolves the path.
+fn stamp_path() -> Result<PathBuf> {
+    Ok(crate::paths::root_config_dir()?.join("skills.json"))
+}
+
+/// `stamp_path`, with its directory created.
 fn stamp_file() -> Result<PathBuf> {
-    let dir = crate::paths::root_config_dir()?;
-    std::fs::create_dir_all(&dir)?;
-    Ok(dir.join("skills.json"))
+    let path = stamp_path()?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    Ok(path)
 }
 
 /// The lock that keeps the daemon and a setup command from running the CLI
