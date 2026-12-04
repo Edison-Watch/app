@@ -135,6 +135,7 @@ pub async fn run(args: RunArgs) -> Result<()> {
             _ = &mut shutdown_signal => {
                 outgoing.clear();
                 supervisor.lock().await.shutdown_children().await;
+                crate::setup::skills::stop_in_flight().await;
                 return Ok(());
             }
         };
@@ -201,6 +202,7 @@ pub async fn run(args: RunArgs) -> Result<()> {
             _ = &mut shutdown_signal => {
                 outgoing.clear();
                 supervisor.lock().await.shutdown_children().await;
+                crate::setup::skills::stop_in_flight().await;
                 return Ok(());
             }
         };

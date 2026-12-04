@@ -1309,11 +1309,12 @@ begin
       'Beeper Setup again to finish.';
   end;
   { Signed in, the daemon runs and installs SealGate's agent skill on its own
-    (sealgate-stdiod setup install-skills). }
+    (sealgate-stdiod setup install-skills) when it finds an AI agent. }
   if SignInDone then
     WizardForm.FinishedLabel.Caption := WizardForm.FinishedLabel.Caption +
-      ' SealGate also adds its skill to the AI agents on this PC (to turn that ' +
-      'off: sealgate-stdiod setup install-skills --skip).';
+      ' When SealGate finds an AI agent on this PC, it adds its skill to it, ' +
+      'which sends skills.sh anonymous telemetry. To stop: sealgate-stdiod ' +
+      'setup install-skills --skip, then setup remove-skills.';
   for I := RowSummary to RowSummary + 3 do
   begin
     case I - RowSummary of
@@ -1874,20 +1875,21 @@ end;
   what the person chose. }
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
-  Params: String;
   ResultCode: Integer;
 begin
   if CurUninstallStep = usUninstall then
   begin
-    Params := 'uninstall';
-    if UninstallData then
-      Params := 'uninstall --purge';
     if FileExists(DaemonExe()) then
     begin
-      { Best effort, and a no-op unless SealGate installed its agent skill.
-        Before the files go: it runs npx from the bundled Node. }
+      Exec(DaemonExe(), 'uninstall', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+      { Remove the agent skill once the daemon is stopped, so it cannot add
+        it back, and before the files go: it runs npx from the bundled Node.
+        Best effort, and a no-op unless SealGate installed the skill. }
       Exec(DaemonExe(), 'setup remove-skills', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-      Exec(DaemonExe(), Params, '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+      { After the removal: --purge deletes the record of what it installed.
+        A second uninstall is harmless. }
+      if UninstallData then
+        Exec(DaemonExe(), 'uninstall --purge', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
     end;
     if UninstallData then
     begin

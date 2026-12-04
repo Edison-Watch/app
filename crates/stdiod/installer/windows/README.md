@@ -25,10 +25,12 @@ Build (Windows, Inno Setup 6.3+):
 ```
 
 It adds no step for SealGate's agent skill: once the PC is signed in, the
-daemon installs it on its own (see [Agent skill](../../README.md#agent-skill)),
-and the Finish page says so when sign-in was done. The uninstaller runs
-`sealgate-stdiod setup remove-skills` before `uninstall`, while the bundled Node
-is still there.
+daemon installs it on its own when it finds an AI agent, and checks again on a
+later start if it finds none (see [Agent skill](../../README.md#agent-skill)).
+The Finish page says so when sign-in was done. The uninstaller runs
+`sealgate-stdiod uninstall` first, so the daemon cannot add the skill back,
+then `sealgate-stdiod setup remove-skills` while the bundled Node is still
+there, then `uninstall --purge` if the person chose to remove the data.
 
 CI builds it, installs it silently, checks and uninstalls it, and keeps the
 `.exe` as an artifact: the `installer-windows` job in

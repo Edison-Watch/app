@@ -1847,6 +1847,10 @@ ensure_agent_skill() {
     info "skipped (--no-skills): neither this script nor the daemon installs it"
     return 0
   fi
+  if ! stdiod_has_skills; then
+    warn "this sealgate-stdiod predates the agent skill, so it was not installed; update it: $PROG update"
+    return 0
+  fi
   local rc
   run sealgate-stdiod setup install-skills >&2 && rc=0 || rc=$?
   case "$rc" in
@@ -1862,8 +1866,20 @@ ensure_agent_skill() {
 # that cannot record it predates the hook too.
 record_skill_opt_out() {
   [ "$NO_SKILLS" -eq 1 ] || return 0
+  if ! stdiod_has_skills; then
+    info "--no-skills: this sealgate-stdiod predates the agent skill and does not install it"
+    return 0
+  fi
   run sealgate-stdiod setup install-skills --skip >&2 \
-    || warn "could not record --no-skills (this sealgate-stdiod predates the agent skill)"
+    || warn "could not record --no-skills; to record it later: sealgate-stdiod setup install-skills --skip"
+}
+
+# Whether this sealgate-stdiod has the skill commands. Asked up front because
+# an older one exits 2 for the unknown subcommand, the same code as "no AI
+# agent found". Dry runs execute nothing, so they assume it does.
+stdiod_has_skills() {
+  [ "$DRY_RUN" -eq 1 ] && return 0
+  sealgate-stdiod setup install-skills --help >/dev/null 2>&1
 }
 
 # ===========================================================================
@@ -1952,7 +1968,12 @@ cmd_update() {
       "$owner" "$([ "$current" -eq 1 ] && printf false || printf true)"
   fi
   step "sealgate-stdiod ${installed:-?} installed; newest $(stdiod_channel_name): $want"
-  if [ "$current" -eq 1 ]; then ok "$(stdiod_current_line "$installed" "$want")"; return 0; fi
+  if [ "$current" -eq 1 ]; then
+    ok "$(stdiod_current_line "$installed" "$want")"
+    # The daemon is not restarted here, but its next start must see the opt-out.
+    [ "$CHECK_ONLY" -eq 1 ] || record_skill_opt_out
+    return 0
+  fi
   if [ "$CHECK_ONLY" -eq 1 ]; then
     warn "update available: ${installed:-?} -> $want"
     todo "$(stdiod_update_hint "$owner")"
@@ -2155,9 +2176,11 @@ cmd_uninstall() {
   confirm "withdraw the '$SERVER_NAME' request/server and remove the stdiod supervisor unit?" || die "aborted" ""
   command -v sealgate-stdiod >/dev/null 2>&1 && {
     run sealgate-stdiod server remove "$SERVER_NAME" || true
+    # Remove the skill after the daemon is stopped, so it cannot add it back.
     # Best effort, and a no-op unless SealGate installed the skill.
-    run sealgate-stdiod setup remove-skills >&2 || true
-    run sealgate-stdiod uninstall
+    if run sealgate-stdiod uninstall; then
+      run sealgate-stdiod setup remove-skills >&2 || true
+    fi
   }
   # Beeper's MCP proxy keeps SealGate's sign-in to Beeper here. Useless without
   # the daemon, and a stale one breaks the next install's approval.
@@ -2230,7 +2253,8 @@ Common flags (also settable as UPPER_SNAKE env vars):
                        (SEALGATE_SKIP_SKILLS=1 does the same; 'update' records it too).
                        It is recorded before the daemon starts. Without it, the daemon runs
                        'npx skills@<pinned> add Edison-Watch/sealgate-mcp', which sends
-                       skills.sh its anonymous install telemetry.
+                       skills.sh its anonymous install telemetry unless DISABLE_TELEMETRY
+                       or DO_NOT_TRACK is set.
   --no-open            Headless device auth: print the approval URL, do not open a browser
   --relogin            Force a fresh device authorization even if already authorized
   --new-device         Register as a NEW device instead of re-binding to the one

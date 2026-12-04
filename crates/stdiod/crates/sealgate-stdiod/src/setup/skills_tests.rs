@@ -4,6 +4,9 @@ use std::collections::HashMap;
 
 use super::*;
 
+/// Serializes the tests that use the process-wide in-flight slot.
+static IN_FLIGHT_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 fn temp_dir(test: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("stdiod-skills-{}-{test}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -29,7 +32,7 @@ fn the_daemon_installs_until_this_version_is_recorded() {
     assert!(Stamp::default().daemon_should_install());
     let current = Stamp {
         installed: Some(Installed::current()),
-        skip: false,
+        ..Stamp::default()
     };
     assert!(!current.daemon_should_install());
     // A release that bumps the pinned CLI (or the skill) installs again.
@@ -38,7 +41,7 @@ fn the_daemon_installs_until_this_version_is_recorded() {
             cli: "skills@1.9.0".into(),
             ..Installed::current()
         }),
-        skip: false,
+        ..Stamp::default()
     };
     assert!(older.daemon_should_install());
 }
@@ -46,8 +49,8 @@ fn the_daemon_installs_until_this_version_is_recorded() {
 #[test]
 fn an_opt_out_stops_the_daemon_install() {
     let skipped = Stamp {
-        installed: None,
         skip: true,
+        ..Stamp::default()
     };
     assert!(!skipped.daemon_should_install());
 }
@@ -59,7 +62,7 @@ fn the_stamp_round_trips_and_an_empty_one_is_no_file() {
 
     let stamp = Stamp {
         installed: Some(Installed::current()),
-        skip: false,
+        ..Stamp::default()
     };
     stamp.save(&path).unwrap();
     assert_eq!(Stamp::load(&path), stamp);
@@ -133,4 +136,87 @@ async fn the_lock_keeps_a_second_run_out() {
     assert!(try_lock(&path).unwrap().is_none());
     drop(held);
     assert!(try_lock(&path).unwrap().is_some());
+}
+
+/// An install that started but did not finish may have written part of the
+/// skill: removal covers it, and the daemon still installs.
+#[test]
+fn an_unfinished_install_is_ours_to_remove() {
+    assert!(!Stamp::default().ours_to_remove());
+    let pending = Stamp {
+        pending: true,
+        ..Stamp::default()
+    };
+    assert!(pending.ours_to_remove());
+    assert!(pending.daemon_should_install());
+    let installed = Stamp {
+        installed: Some(Installed::current()),
+        ..Stamp::default()
+    };
+    assert!(installed.ours_to_remove());
+}
+
+/// On shutdown the daemon stops the CLI it is running, with what it started.
+#[cfg(unix)]
+#[tokio::test]
+async fn stop_in_flight_ends_the_whole_tree() {
+    let _guard = IN_FLIGHT_TESTS.lock().await;
+    let mut cmd = tokio::process::Command::new("/bin/sh");
+    cmd.args(["-c", "sleep 30 & wait"]).process_group(0);
+    let mut child = cmd.spawn().unwrap();
+    set_in_flight(child.id());
+    stop_in_flight().await;
+    let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
+        .await
+        .expect("the CLI should have stopped")
+        .unwrap();
+    assert!(!status.success());
+    assert!(IN_FLIGHT.lock().unwrap().is_none());
+    stop_in_flight().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_timeout_ends_the_whole_tree() {
+    let _guard = IN_FLIGHT_TESTS.lock().await;
+    let dir = temp_dir("timeout");
+    let pid_file = dir.join("pid");
+    let mut cmd = tokio::process::Command::new("/bin/sh");
+    cmd.arg("-c").arg(format!(
+        "sleep 30 & echo $! > '{}'; wait",
+        pid_file.display()
+    ));
+    let err = run_bounded(cmd, Duration::from_secs(1)).await.unwrap_err();
+    assert!(format!("{err:#}").contains("did not finish within 1s"));
+    let grandchild = std::fs::read_to_string(&pid_file).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    // Gone, or a zombie waiting for init to reap it.
+    let mut gone = false;
+    for _ in 0..50 {
+        let out = std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", grandchild.trim()])
+            .output()
+            .unwrap();
+        let state = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if state.is_empty() || state.starts_with('Z') {
+            gone = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(gone, "the CLI's child outlived the timeout");
+}
+
+#[tokio::test]
+async fn a_finished_command_returns_its_output() {
+    let _guard = IN_FLIGHT_TESTS.lock().await;
+    let mut cmd = tokio::process::Command::new(if cfg!(windows) { "cmd" } else { "/bin/sh" });
+    if cfg!(windows) {
+        cmd.args(["/c", "echo out"]);
+    } else {
+        cmd.args(["-c", "echo out; echo err >&2"]);
+    }
+    let output = run_bounded(cmd, Duration::from_secs(10)).await.unwrap();
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("out"));
 }

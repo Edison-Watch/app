@@ -71,13 +71,15 @@ pub enum SetupCommand {
     WaitApproved(WaitApprovedArgs),
     /// Install SealGate's agent skill (sealgate-gateway) for the AI agents on
     /// this computer, with the pinned skills.sh CLI (`npx skills add ... -g
-    /// -y`), which sends skills.sh its anonymous install telemetry. The
-    /// daemon does this on its own once per version; `--skip` (or
-    /// SEALGATE_SKIP_SKILLS=1) turns that off. Exits 2 when no AI agent was
-    /// found.
+    /// -y`), which sends skills.sh its anonymous install telemetry unless
+    /// DISABLE_TELEMETRY or DO_NOT_TRACK is set. The daemon does this on its
+    /// own once per version; `--skip` (or SEALGATE_SKIP_SKILLS=1) turns that
+    /// off. Exits 2 when no AI agent was found.
     InstallSkills(InstallSkillsArgs),
     /// Remove the agent skill, if `install-skills` or the daemon installed
-    /// it. For uninstallers.
+    /// it. For uninstallers, after `uninstall` has stopped the daemon: an
+    /// installed daemon adds the skill back when it next starts, unless
+    /// `install-skills --skip` recorded the opt-out.
     RemoveSkills(CommonArgs),
 }
 

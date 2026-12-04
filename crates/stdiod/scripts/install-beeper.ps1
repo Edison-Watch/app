@@ -1935,6 +1935,10 @@ function Write-Result {
 function Ensure-AgentSkill {
     Step 'SealGate agent skill'
     if ($script:NO_SKILLS) { Info 'skipped (--no-skills): neither this script nor the daemon installs it'; return }
+    if (-not (Test-StdiodHasSkills)) {
+        Warn "this sealgate-stdiod predates the agent skill, so it was not installed; update it: $($script:RERUN) update"
+        return
+    }
     $rc = Invoke-Live 'sealgate-stdiod' @('setup', 'install-skills')
     switch ($rc) {
         0 { Info "skip it on this PC with: $($script:RERUN) install --no-skills" }
@@ -1949,8 +1953,28 @@ function Ensure-AgentSkill {
 # that cannot record it predates the hook too.
 function Save-SkillOptOut {
     if (-not $script:NO_SKILLS) { return }
+    if (-not (Test-StdiodHasSkills)) {
+        Info '--no-skills: this sealgate-stdiod predates the agent skill and does not install it'
+        return
+    }
     $rc = Invoke-Live 'sealgate-stdiod' @('setup', 'install-skills', '--skip')
-    if ($rc -ne 0) { Warn 'could not record --no-skills (this sealgate-stdiod predates the agent skill)' }
+    if ($rc -ne 0) { Warn 'could not record --no-skills; to record it later: sealgate-stdiod setup install-skills --skip' }
+}
+
+# Whether this sealgate-stdiod has the skill commands. Asked up front because
+# an older one exits 2 for the unknown subcommand, the same code as "no AI
+# agent found". Dry runs execute nothing, so they assume it does.
+function Test-StdiodHasSkills {
+    if ($script:DRY_RUN) { return $true }
+    if (-not (Test-Command 'sealgate-stdiod')) { return $false }
+    $eap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $null = & sealgate-stdiod setup install-skills --help 2>&1
+        return ($LASTEXITCODE -eq 0)
+    } finally {
+        $ErrorActionPreference = $eap
+    }
 }
 
 # ===========================================================================
@@ -2019,7 +2043,12 @@ function Invoke-CmdUpdate {
         Write-Output (ConvertTo-Json -InputObject $obj -Compress)
     }
     Step "sealgate-stdiod $shown installed; newest $(Get-StdiodChannelName): $want"
-    if ($current) { Ok (Get-StdiodCurrentLine $installed $want); return }
+    if ($current) {
+        Ok (Get-StdiodCurrentLine $installed $want)
+        # The daemon is not restarted here, but its next start must see the opt-out.
+        if (-not $script:CHECK_ONLY) { Save-SkillOptOut }
+        return
+    }
     if ($script:CHECK_ONLY) {
         Warn "update available: $shown -> $want"
         Todo (Get-StdiodUpdateHint $owner)
@@ -2151,9 +2180,11 @@ function Invoke-CmdUninstall {
     if (-not (Confirm-Action "withdraw the '$($script:SERVER_NAME)' request/server and remove the stdiod Scheduled Task?")) { Die 'aborted' '' }
     if (Test-Command 'sealgate-stdiod') {
         $null = Invoke-Live 'sealgate-stdiod' @('server', 'remove', $script:SERVER_NAME)
-        # Best effort, and a no-op unless SealGate installed the skill.
-        $null = Invoke-Live 'sealgate-stdiod' @('setup', 'remove-skills')
-        $null = Invoke-Live 'sealgate-stdiod' @('uninstall')
+        # Remove the skill after the daemon is stopped, so it cannot add it
+        # back. Best effort, and a no-op unless SealGate installed the skill.
+        if ((Invoke-Live 'sealgate-stdiod' @('uninstall')) -eq 0) {
+            $null = Invoke-Live 'sealgate-stdiod' @('setup', 'remove-skills')
+        }
     }
     # Beeper's MCP proxy keeps SealGate's sign-in to Beeper here. Useless
     # without the daemon, and a stale one breaks the next install's approval.
@@ -2213,8 +2244,9 @@ one-liner takes options):
   --no-preauth         Skip OAuth priming during install (prompt then fires at first spawn)
   --no-skills          Do not install SealGate's agent skill (sealgate-gateway) for the AI agents
                        on this PC, and keep the daemon from installing it (SEALGATE_SKIP_SKILLS=1
-                       does the same). Without it, the daemon runs 'npx skills@<pinned> add
-                       Edison-Watch/sealgate-mcp', which sends skills.sh its anonymous install telemetry.
+                       does the same; 'update' records it too). Without it, the daemon runs
+                       'npx skills@<pinned> add Edison-Watch/sealgate-mcp', which sends skills.sh
+                       its anonymous install telemetry unless DISABLE_TELEMETRY or DO_NOT_TRACK is set.
   --no-open            Headless device auth: print the approval URL, do not open a browser
   --relogin            Force a fresh device authorization even if already authorized
   --new-device         Register as a NEW device instead of re-binding this machine's record. Implies --relogin.

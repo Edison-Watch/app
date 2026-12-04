@@ -1,6 +1,10 @@
 //! SealGate's agent skill: `setup install-skills`, `setup remove-skills`, and
 //! the daemon's run of the same install once per version.
 //!
+//! Uninstallers stop the daemon before `remove-skills`: a running daemon
+//! installs the skill again when it next starts. On shutdown the daemon
+//! stops an install it has in flight ([`stop_in_flight`]).
+//!
 //! The skill ([`SKILL_NAME`] from [`SKILL_SOURCE`]) tells an AI agent to route
 //! data integrations through the `sealgate` MCP server. It is installed with
 //! the skills.sh CLI, pinned to [`SKILLS_CLI`], for every user-level ("global")
@@ -16,7 +20,8 @@
 
 use std::fs::{File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{Output, Stdio};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -39,6 +44,8 @@ pub const SKIP_ENV: &str = "SEALGATE_SKIP_SKILLS";
 const INSTALL_TIMEOUT: Duration = Duration::from_secs(180);
 /// Shorter: uninstallers wait for it.
 const REMOVE_TIMEOUT: Duration = Duration::from_secs(60);
+/// The CLI this process is running now, so a daemon shutting down can stop it.
+static IN_FLIGHT: Mutex<Option<u32>> = Mutex::new(None);
 const SKIP_HINT: &str =
     "to stop SealGate installing it: sealgate-stdiod setup install-skills --skip";
 
@@ -77,6 +84,10 @@ struct Stamp {
     /// The person opted out: the daemon does not install the skill.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     skip: bool,
+    /// An install started and has not succeeded yet. It may have written
+    /// part of the skill, so `remove-skills` removes it too.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pending: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -122,6 +133,22 @@ impl Stamp {
 
     fn daemon_should_install(&self) -> bool {
         !self.skip && !self.is_current()
+    }
+
+    /// Whether this computer's SealGate may have put the skill in place.
+    fn ours_to_remove(&self) -> bool {
+        self.installed.is_some() || self.pending
+    }
+
+    /// Run the install CLI, recording that it started (`pending`) and,
+    /// once it succeeds, what it installed.
+    async fn install(&mut self, path: &Path) -> Result<()> {
+        self.pending = true;
+        self.save(path)?;
+        run_cli(&add_args(), INSTALL_TIMEOUT, path.parent().unwrap_or(path)).await?;
+        self.installed = Some(Installed::current());
+        self.pending = false;
+        self.save(path)
     }
 }
 
@@ -221,29 +248,10 @@ async fn lock(stamp: &Path, wait: Duration) -> Result<File> {
 /// Run `npx <args>` with no input, so the CLI can never wait on a prompt.
 async fn run_cli(args: &[String], timeout: Duration, cwd: &Path) -> Result<()> {
     let mut cmd = crate::proc::build_child_command("npx", args);
-    cmd.current_dir(cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    #[cfg(unix)]
-    cmd.process_group(0);
-    let child = cmd
-        .spawn()
-        .map_err(|e| anyhow!("could not start npx (is Node installed?): {e}"))?;
-    let pid = child.id();
-    let output = match tokio::time::timeout(timeout, child.wait_with_output()).await {
-        Ok(output) => output?,
-        Err(_) => {
-            if let Some(pid) = pid {
-                super::approve::kill_tree(pid).await;
-            }
-            bail!(
-                "npx {SKILLS_CLI} did not finish within {}s",
-                timeout.as_secs()
-            );
-        }
-    };
+    cmd.current_dir(cwd);
+    let output = run_bounded(cmd, timeout)
+        .await
+        .map_err(|e| anyhow!("npx {SKILLS_CLI}: {e:#}"))?;
     if output.status.success() {
         return Ok(());
     }
@@ -257,6 +265,75 @@ async fn run_cli(args: &[String], timeout: Duration, cwd: &Path) -> Result<()> {
         output.status,
         last_lines(&text)
     )
+}
+
+/// Run `cmd` to its end, or past `timeout` end it and everything it started.
+async fn run_bounded(mut cmd: tokio::process::Command, timeout: Duration) -> Result<Output> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| anyhow!("could not start it (is Node installed?): {e}"))?;
+    let stdout = read_all(child.stdout.take());
+    let stderr = read_all(child.stderr.take());
+    let pid = child.id();
+    set_in_flight(pid);
+    // Wait on `child` by reference: on a timeout it must still be alive (and
+    // not yet killed by `kill_on_drop`) while the tree kill looks for its
+    // descendants, or `taskkill /T` finds no tree to end.
+    let status = tokio::time::timeout(timeout, child.wait()).await;
+    set_in_flight(None);
+    let status = match status {
+        Ok(status) => status?,
+        Err(_) => {
+            if let Some(pid) = pid {
+                crate::proc::kill_tree(pid).await;
+            }
+            let _ = child.kill().await;
+            stdout.abort();
+            stderr.abort();
+            bail!("did not finish within {}s", timeout.as_secs());
+        }
+    };
+    Ok(Output {
+        status,
+        stdout: stdout.await.unwrap_or_default(),
+        stderr: stderr.await.unwrap_or_default(),
+    })
+}
+
+/// Read a child's pipe to the end in the background.
+fn read_all<R>(pipe: Option<R>) -> tokio::task::JoinHandle<Vec<u8>>
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+{
+    tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = pipe {
+            let _ = tokio::io::AsyncReadExt::read_to_end(&mut pipe, &mut buf).await;
+        }
+        buf
+    })
+}
+
+fn set_in_flight(pid: Option<u32>) {
+    if let Ok(mut slot) = IN_FLIGHT.lock() {
+        *slot = pid;
+    }
+}
+
+/// Stop the CLI this process is running, and what it started. For the
+/// daemon's shutdown: dropping the task would end only `npx`, leaving the
+/// CLI it started to write the skill after the daemon (and its lock) is gone.
+pub async fn stop_in_flight() {
+    let pid = IN_FLIGHT.lock().ok().and_then(|mut slot| slot.take());
+    if let Some(pid) = pid {
+        crate::proc::kill_tree(pid).await;
+    }
 }
 
 /// The CLI's last few lines, without terminal codes or npm's notices.
@@ -330,9 +407,7 @@ pub async fn run_install(rep: &Reporter, skip: bool, force: bool) -> Result<i32>
     rep.info(&format!(
         "installing the {SKILL_NAME} agent skill with npx {SKILLS_CLI}"
     ));
-    run_cli(&add_args(), INSTALL_TIMEOUT, path.parent().unwrap_or(&path)).await?;
-    stamp.installed = Some(Installed::current());
-    stamp.save(&path)?;
+    stamp.install(&path).await?;
     rep.ok(&format!(
         "installed the {SKILL_NAME} agent skill for {}",
         agents.join(", ")
@@ -343,12 +418,15 @@ pub async fn run_install(rep: &Reporter, skip: bool, force: bool) -> Result<i32>
 }
 
 /// `setup remove-skills`: remove the skill if this computer's SealGate
-/// installed it. For uninstallers, which ignore its exit code.
+/// installed it. For uninstallers, which ignore its exit code and run it
+/// after stopping the daemon.
 pub async fn run_remove(rep: &Reporter) -> Result<i32> {
     let path = stamp_file()?;
-    let _lock = lock(&path, Duration::from_secs(10)).await?;
+    // Waits out an install in flight (a setup command's; a stopped daemon
+    // has ended its own), so that one does not survive the removal.
+    let _lock = lock(&path, INSTALL_TIMEOUT + Duration::from_secs(30)).await?;
     let stamp = Stamp::load(&path);
-    if stamp.installed.is_none() {
+    if !stamp.ours_to_remove() {
         rep.info("SealGate did not install its agent skill here; nothing to remove");
         rep.result(json!({ "removed": false }));
         return Ok(EXIT_OK);
@@ -360,13 +438,17 @@ pub async fn run_remove(rep: &Reporter) -> Result<i32> {
             format!("could not remove the {SKILL_NAME} skill (remove it yourself: npx {SKILLS_CLI} remove {SKILL_NAME} -g -y)")
         })?;
     Stamp {
-        installed: None,
         skip: stamp.skip,
+        ..Stamp::default()
     }
     .save(&path)?;
     rep.ok(&format!(
         "removed the {SKILL_NAME} agent skill from this computer's AI agents"
     ));
+    if !stamp.skip && crate::platform::is_installed().unwrap_or(false) {
+        rep.info("the daemon is still installed and adds it again when it next starts");
+        rep.action("to keep it off: sealgate-stdiod setup install-skills --skip");
+    }
     rep.result(json!({ "removed": true }));
     Ok(EXIT_OK)
 }
@@ -408,9 +490,7 @@ async fn auto_install() -> Result<Option<String>> {
             "no AI agent found on this computer; the {SKILL_NAME} agent skill is installed on a later start"
         )));
     }
-    run_cli(&add_args(), INSTALL_TIMEOUT, path.parent().unwrap_or(&path)).await?;
-    stamp.installed = Some(Installed::current());
-    stamp.save(&path)?;
+    stamp.install(&path).await?;
     Ok(Some(format!(
         "installed the {SKILL_NAME} agent skill ({SKILLS_CLI}) for {}",
         agents.join(", ")

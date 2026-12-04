@@ -122,6 +122,29 @@ pub(crate) fn build_child_command(program: &str, args: &[String]) -> Command {
     }
 }
 
+/// Stop `pid` and everything it started (cmd, npx, node). On Unix the child
+/// must lead its own process group (`process_group(0)`).
+pub(crate) async fn kill_tree(pid: u32) {
+    #[cfg(windows)]
+    {
+        let _ = Command::new("taskkill")
+            .args(["/pid", &pid.to_string(), "/t", "/f"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
+    }
+    #[cfg(unix)]
+    {
+        let _ = Command::new("kill")
+            // `--`: procps kill reads a bare `-<pid>` as an option and
+            // signals nothing.
+            .args(["-TERM", "--", &format!("-{pid}")])
+            .status()
+            .await;
+    }
+}
+
 /// One-time child-spawn environment setup, run once at daemon startup.
 ///
 /// On Linux, resolves the user's *interactive login-shell* PATH so child MCP

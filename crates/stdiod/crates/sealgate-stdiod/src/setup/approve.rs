@@ -219,34 +219,13 @@ fn restart_daemon(rep: &Reporter, paused: bool) -> bool {
 /// Stop the proxy and everything it started (cmd, npx, node).
 async fn stop_tree(child: &mut tokio::process::Child, pid: Option<u32>) {
     if let Some(pid) = pid {
-        kill_tree(pid).await;
+        crate::proc::kill_tree(pid).await;
     }
     if tokio::time::timeout(Duration::from_secs(3), child.wait())
         .await
         .is_err()
     {
         let _ = child.kill().await;
-    }
-}
-
-/// Stop `pid` and everything it started. On Unix the child must lead its own
-/// process group (`process_group(0)`).
-pub(super) async fn kill_tree(pid: u32) {
-    #[cfg(windows)]
-    {
-        let _ = tokio::process::Command::new("taskkill")
-            .args(["/pid", &pid.to_string(), "/t", "/f"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .await;
-    }
-    #[cfg(unix)]
-    {
-        let _ = tokio::process::Command::new("kill")
-            .args(["-TERM", &format!("-{pid}")])
-            .status()
-            .await;
     }
 }
 
