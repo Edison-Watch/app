@@ -216,6 +216,26 @@ credential. `logout` removes authentication while retaining preferences;
 
 </details>
 
+## Connect to multiple backends
+
+Keep your existing sign-in and add a named profile for each additional backend.
+One daemon opens a separate WebSocket for each signed-in profile. Each profile
+has its own credentials, connection state, and MCP server processes.
+
+```sh
+sealgate-stdiod login --profile staging --backend https://staging.example.com
+sealgate-stdiod status --profile staging
+sealgate-stdiod logout --profile staging
+```
+
+Complete browser authorization for each new backend once. A running daemon
+discovers new profiles automatically. If the service is not installed, run
+`sealgate-stdiod install` once after signing in. Commands without `--profile`
+continue to use your existing default sign-in. Named profiles are stored under
+`~/.config/sealgate-stdiod/profiles/<name>/`. Use `--profile` with `server` commands
+to manage MCP servers for that backend. `uninstall --purge` removes all named
+profiles. Add `--keep-profiles` to preserve their sign-ins and preferences.
+
 ## Files on disk
 
 TLDR: the daemon keeps almost nothing durable - the backend is the source of truth.
@@ -228,8 +248,13 @@ TLDR: the daemon keeps almost nothing durable - the backend is the source of tru
   config.toml                      # backend URL, account IDs, token, device ID, secret (mode 0600)
   server_envs.json                 # legacy-auth local server values (mode 0600)
   server_envs/<namespace>.json     # client-installation-isolated server values (mode 0600)
-  state.json                       # atomic writes; snapshot consumed by the desktop tray UI
-  skills.json                      # the last agent skill install (daemon or setup command), or the opt-out
+  state.json                       # default connection snapshot for the desktop tray
+  skills.json                      # the last agent skill install (daemon or setup command), or the opt-out; one per machine
+  profiles/<name>/                 # named backend
+    config.toml                    # backend URL and credentials (mode 0600)
+    state.json                     # connection and child snapshot
+    server_envs.json               # legacy-auth server values (mode 0600)
+    server_envs/<namespace>.json   # client-installation server values (mode 0600)
 ~/Library/Logs/sealgate-stdiod/      # macOS - platform-equivalent paths elsewhere
   daemon.log                       # rotated daily
   child-<name>.log                 # per-child stdout/stderr capture

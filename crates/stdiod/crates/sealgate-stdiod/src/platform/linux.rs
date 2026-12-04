@@ -133,8 +133,7 @@ pub fn install() -> Result<()> {
     // Refuse to install without credentials - the daemon would just spin in
     // a reconnect loop. Surface it now, not later in the logs. (Mirrors the
     // macOS path.)
-    let cfg = crate::config::PersistedConfig::load()?;
-    cfg.ensure_installable()?;
+    crate::daemon_profiles::ensure_daemon_installable()?;
 
     if !systemd_user_available() {
         return Err(anyhow!(

@@ -70,7 +70,7 @@ export async function handleStdiodReset(deps: StdiodResetDeps): Promise<void> {
     title: 'Reset Local Tunnel',
     message: 'Reset the local stdio tunnel daemon?',
     detail:
-      'This stops the daemon, wipes its local config, state, and logs, then ' +
+      'This stops the daemon, clears the default sign-in, connection state, and logs, then ' +
       're-registers and restarts it with your current credentials. Tunneled ' +
       'servers reconnect automatically. Use this if the tunnel is stuck or ' +
       'failed to start.'

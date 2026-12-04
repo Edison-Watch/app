@@ -271,12 +271,12 @@ fn target() -> ReportTarget {
 }
 
 fn worker() -> Worker {
-    let (events, rx) = mpsc::channel();
+    let (_, rx) = mpsc::channel();
     Worker {
         platform: Some(Box::new(Fake::default())),
-        read_local: auto,
+        read_local: Box::new(auto),
         rx,
-        events,
+        events: Weak::new(),
         status: Arc::new(Mutex::new(KeepAwakeStatus {
             local: LocalChoice::Auto,
             desired: false,
