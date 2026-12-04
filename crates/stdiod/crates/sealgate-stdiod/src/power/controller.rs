@@ -19,7 +19,7 @@
 //! next `client_hello` can say that the last disconnect was a sleep.
 
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use tracing::{debug, info, warn};
@@ -82,7 +82,7 @@ enum ReportResult {
 /// Handle to the controller thread. Cheap to clone.
 #[derive(Clone)]
 pub struct KeepAwake {
-    events: mpsc::Sender<Event>,
+    events: Arc<mpsc::Sender<Event>>,
     status: Arc<Mutex<KeepAwakeStatus>>,
     resume: Arc<Resume>,
     /// False where keep-awake is not offered (every OS except Windows). The
@@ -96,10 +96,14 @@ impl KeepAwake {
     /// the backend sends one, and its local choice applies while
     /// `config.toml` cannot be read. Returns after the first decision, so the
     /// first `client_hello` already carries the real state.
-    pub fn start(previous: Option<KeepAwakeStatus>, writer: StateWriter) -> Self {
+    pub fn start(
+        previous: Option<KeepAwakeStatus>,
+        writer: StateWriter,
+        config_path: std::path::PathBuf,
+    ) -> Self {
         Self::start_with(
             super::platform(),
-            super::read_local_choice,
+            move || super::read_local_choice(&config_path),
             previous.is_some_and(|status| status.desired),
             previous.map(|status| status.local).unwrap_or_default(),
             writer,
@@ -108,7 +112,7 @@ impl KeepAwake {
 
     pub(crate) fn start_with(
         platform: Option<Box<dyn Platform>>,
-        read_local: fn() -> Result<LocalChoice, String>,
+        read_local: impl Fn() -> Result<LocalChoice, String> + Send + 'static,
         initial_desired: bool,
         initial_local: LocalChoice,
         writer: StateWriter,
@@ -120,7 +124,7 @@ impl KeepAwake {
             effective: Effective::Inactive,
         }));
         let handle = Self {
-            events,
+            events: Arc::new(events),
             status: status.clone(),
             resume: Arc::new(Resume::new()),
             enabled: platform.is_some(),
@@ -128,9 +132,9 @@ impl KeepAwake {
         let (ready_tx, ready_rx) = mpsc::channel();
         let worker = Worker {
             platform,
-            read_local,
+            read_local: Box::new(read_local),
             rx,
-            events: handle.events.clone(),
+            events: Arc::downgrade(&handle.events),
             status,
             resume: handle.resume.clone(),
             writer,
@@ -215,9 +219,9 @@ struct Session {
 
 struct Worker {
     platform: Option<Box<dyn Platform>>,
-    read_local: fn() -> Result<LocalChoice, String>,
+    read_local: Box<dyn Fn() -> Result<LocalChoice, String> + Send>,
     rx: mpsc::Receiver<Event>,
-    events: mpsc::Sender<Event>,
+    events: Weak<mpsc::Sender<Event>>,
     status: Arc<Mutex<KeepAwakeStatus>>,
     resume: Arc<Resume>,
     writer: StateWriter,
@@ -469,6 +473,9 @@ impl Worker {
                     warn!(%error, "keep-awake: could not report the state to the backend");
                     ReportResult::Failed
                 }
+            };
+            let Some(events) = events.upgrade() else {
+                return;
             };
             let _ = events.send(Event::Reported {
                 generation,

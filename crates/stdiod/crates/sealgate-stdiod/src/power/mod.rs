@@ -219,12 +219,11 @@ fn lock_with<T>(
 /// cannot be read or parsed, is an error, so that the controller keeps its
 /// last choice instead of switching an explicit `on` or `off` to `auto`.
 /// On Windows, saving the file leaves a moment in which it is missing.
-pub fn read_local_choice() -> Result<LocalChoice, String> {
-    let path = crate::paths::config_file().map_err(|error| format!("{error:#}"))?;
+pub fn read_local_choice(path: &std::path::Path) -> Result<LocalChoice, String> {
     if !path.exists() {
         return Err(format!("{} is missing", path.display()));
     }
-    crate::config::PersistedConfig::load_from(&path)
+    crate::config::PersistedConfig::load_from(path)
         .map(|config| config.power.keep_awake())
         .map_err(|error| format!("{error:#}"))
 }

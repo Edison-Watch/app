@@ -6,7 +6,7 @@ use thiserror::Error;
 
 use crate::{config, tunnel};
 
-#[derive(Debug, Args, Clone)]
+#[derive(Debug, Args, Clone, Default)]
 pub struct RunArgs {
     /// Backend base URL (http://localhost:8000, https://dashboard.sealgate.ai, ...).
     /// Falls back to `backend_url` in `~/.config/sealgate-stdiod/config.toml`.

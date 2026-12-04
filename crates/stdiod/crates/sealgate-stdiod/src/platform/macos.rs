@@ -351,8 +351,7 @@ pub fn install() -> Result<()> {
     // Refuse to install if there are no credentials on disk - the daemon
     // would just spin in a reconnect loop. The user sees this error
     // immediately rather than discovering it in the logs later.
-    let cfg = crate::config::PersistedConfig::load()?;
-    cfg.ensure_installable()?;
+    crate::daemon_profiles::ensure_daemon_installable()?;
 
     let binary = std::env::current_exe().context("could not resolve current exe path")?;
     let log = paths::daemon_log_file()?;
