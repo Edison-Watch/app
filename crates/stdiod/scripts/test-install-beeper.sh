@@ -183,7 +183,7 @@ src_home() {
     >"$bin/sealgate-stdiod"
   chmod +x "$bin/sealgate-stdiod"
   HOME="$home" XDG_CONFIG_HOME="$home/.config" NO_COLOR=1 PATH="$bin:$PATH" \
-    bash "$SCRIPT" install --from-source --dry-run --sg-backend https://127.0.0.1:9 </dev/null 2>&1
+    bash "$SCRIPT" install --from-source --dry-run --sg-backend https://127.0.0.1:9 "${@:3}" </dev/null 2>&1
 }
 out="$(src_home cargo .cargo/bin)"
 check "install --from-source rebuilds a cargo-built daemon that is already installed" \
@@ -191,6 +191,25 @@ check "install --from-source rebuilds a cargo-built daemon that is already insta
 out="$(src_home oneliner .local/bin)"
 check "install --from-source leaves the one-liner's daemon alone" \
   grep -q 'oneliner install; --from-source only rebuilds a cargo-built daemon' <<<"$out"
+
+echo "== agent skill opt-out (dry-run, a cargo-built daemon so nothing is downloaded)"
+# The daemon installs the skill when it starts, so --no-skills must be on disk
+# before the first command that starts it: login (a daemon waiting for one) or
+# install. The environment variable has to be recorded the same way, since the
+# supervised daemon does not inherit it.
+order_ok() {
+  awk '/would run: sealgate-stdiod setup install-skills --skip/ { skip = NR }
+       /would run: sealgate-stdiod (login|install)( |$)/ { if (!first) first = NR }
+       END { exit !(skip && first && skip < first) }' <<<"$1"
+}
+out="$(src_home cargo .cargo/bin --no-skills)"
+check "--no-skills is recorded before the daemon is logged in or started" order_ok "$out"
+check "and the closing step does not install the skill" grep -q 'skipped (--no-skills)' <<<"$out"
+out="$(SEALGATE_SKIP_SKILLS=1 src_home cargo .cargo/bin)"
+check "SEALGATE_SKIP_SKILLS=1 is recorded the same way" order_ok "$out"
+out="$(SEALGATE_SKIP_SKILLS=0 src_home cargo .cargo/bin)"
+check "SEALGATE_SKIP_SKILLS=0 does not opt out" \
+  bash -c '! grep -q "install-skills --skip" <<<"$1" && grep -q "would run: sealgate-stdiod setup install-skills$" <<<"$1"' _ "$out"
 
 echo
 if [ "$FAILURES" -gt 0 ]; then echo "$FAILURES check(s) failed"; exit 1; fi

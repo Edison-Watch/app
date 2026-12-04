@@ -143,7 +143,10 @@ $script:NO_OPEN = $false
 $script:RELOGIN = $false
 $script:NEW_DEVICE = $false
 $script:NO_PREAUTH = $false
-$script:NO_SKILLS = $false
+# SEALGATE_SKIP_SKILLS asks the same as --no-skills, read as the daemon reads
+# it. The script must still record it (Save-SkillOptOut): the supervised
+# daemon does not inherit this environment.
+$script:NO_SKILLS = [bool]$env:SEALGATE_SKIP_SKILLS -and (@('', '0', 'false') -notcontains $env:SEALGATE_SKIP_SKILLS.Trim().ToLower())
 $script:BEEPER_READY = $false
 $script:STDIOD_CONNECTED = $false
 $script:MCP_ENDPOINT = ''
@@ -1931,14 +1934,23 @@ function Write-Result {
 # SEALGATE_SKIP_SKILLS=1) records the opt-out instead, so the daemon skips it.
 function Ensure-AgentSkill {
     Step 'SealGate agent skill'
-    $skillArgs = @('setup', 'install-skills')
-    if ($script:NO_SKILLS) { $skillArgs += '--skip' }
-    $rc = Invoke-Live 'sealgate-stdiod' $skillArgs
+    if ($script:NO_SKILLS) { Info 'skipped (--no-skills): neither this script nor the daemon installs it'; return }
+    $rc = Invoke-Live 'sealgate-stdiod' @('setup', 'install-skills')
     switch ($rc) {
-        0 { if (-not $script:NO_SKILLS) { Info "skip it on this PC with: $($script:RERUN) install --no-skills" } }
+        0 { Info "skip it on this PC with: $($script:RERUN) install --no-skills" }
         2 { }
         default { Warn 'could not install the agent skill now; the daemon tries again when it next starts' }
     }
+}
+
+# Record --no-skills before anything starts or restarts the daemon (install,
+# login, update): the daemon's start hook installs the skill, so an opt-out
+# written afterwards comes too late. Needs the new exe in place; a release
+# that cannot record it predates the hook too.
+function Save-SkillOptOut {
+    if (-not $script:NO_SKILLS) { return }
+    $rc = Invoke-Live 'sealgate-stdiod' @('setup', 'install-skills', '--skip')
+    if ($rc -ne 0) { Warn 'could not record --no-skills (this sealgate-stdiod predates the agent skill)' }
 }
 
 # ===========================================================================
@@ -1948,6 +1960,7 @@ function Invoke-CmdInstall {
     # Assume yes for this command only, unless --yes or --interactive spoke.
     if (-not $script:YES_SET) { $script:ASSUME_YES = $true }
     Ensure-Deps
+    Save-SkillOptOut
     Ensure-BeeperDesktop
     Ensure-StdiodAuth
     Ensure-StdiodSupervised
@@ -2019,6 +2032,7 @@ function Invoke-CmdUpdate {
     if (-not (Install-StdiodPrebuilt)) {
         Die "could not update sealgate-stdiod to $($script:STDIOD_TARGET_TAG) (see the warnings above); $shown is still installed" "retry, or pin a release with --stdiod-tag <tag> (list them: $($script:RERUN) tags)"
     }
+    Save-SkillOptOut
     if (Restart-StdiodIfSupervised) {
         Info "waiting up to $($script:CONNECT_WAIT)s for the daemon to reconnect"
         if (Wait-StdiodConnected $script:CONNECT_WAIT) { Ok "daemon reconnected on $want" }

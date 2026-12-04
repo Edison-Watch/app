@@ -251,7 +251,7 @@ through the same Node lookup as its child servers. `-g` installs into the user-l
 
 After a successful install the daemon writes `skills.json` (source, skill and CLI version) and does not run it again until a release changes those. A failure (no Node, no network) is logged and retried on the next start. `sealgate-stdiod setup install-skills` does the same in the foreground; the install scripts run it at the end of `install`.
 
-To opt out: `SEALGATE_SKIP_SKILLS=1`, `sealgate-stdiod setup install-skills --skip` (kept in `skills.json`; a later `setup install-skills` turns the install back on), or `--no-skills` on the install scripts. `sealgate-stdiod setup remove-skills` removes the skill (`npx -y skills@1.10.1 remove sealgate-gateway -g -y`) if SealGate installed it; the scripts' `uninstall` and the Windows uninstaller run it. `sealgate-stdiod uninstall` does not, because the desktop app runs it to stop the daemon on sign-out.
+To opt out: `SEALGATE_SKIP_SKILLS=1`, `sealgate-stdiod setup install-skills --skip` (kept in `skills.json`; a later `setup install-skills` turns the install back on), or `--no-skills` on the install scripts (they also honor `SEALGATE_SKIP_SKILLS`), which record it before they first start or restart the daemon. The Windows setup program has no switch for it: there, run `--skip` after setup, then `remove-skills` if the daemon has already installed the skill. `sealgate-stdiod setup remove-skills` removes the skill (`npx -y skills@1.10.1 remove sealgate-gateway -g -y`) if SealGate installed it; the scripts' `uninstall` and the Windows uninstaller run it. `sealgate-stdiod uninstall` does not, because the desktop app runs it to stop the daemon on sign-out.
 
 ## Architecture
 
