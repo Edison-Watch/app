@@ -190,21 +190,10 @@ async fn a_timeout_ends_the_whole_tree() {
     assert!(format!("{err:#}").contains("did not finish within 1s"));
     let grandchild = std::fs::read_to_string(&pid_file).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
-    // Gone, or a zombie waiting for init to reap it.
-    let mut gone = false;
-    for _ in 0..50 {
-        let out = std::process::Command::new("ps")
-            .args(["-o", "stat=", "-p", grandchild.trim()])
-            .output()
-            .unwrap();
-        let state = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if state.is_empty() || state.starts_with('Z') {
-            gone = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    assert!(gone, "the CLI's child outlived the timeout");
+    assert!(
+        gone(grandchild.trim()).await,
+        "the CLI's child outlived the timeout"
+    );
 }
 
 #[tokio::test]
@@ -219,4 +208,60 @@ async fn a_finished_command_returns_its_output() {
     let output = run_bounded(cmd, Duration::from_secs(10)).await.unwrap();
     assert!(output.status.success());
     assert!(String::from_utf8_lossy(&output.stdout).contains("out"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_child_holding_the_pipe_is_bounded_too() {
+    let _guard = IN_FLIGHT_TESTS.lock().await;
+    let dir = temp_dir("pipe");
+    let pid_file = dir.join("pid");
+    // The root exits at once; its child keeps stdout open.
+    let mut cmd = tokio::process::Command::new("/bin/sh");
+    cmd.arg("-c")
+        .arg(format!("sleep 30 & echo $! > '{}'", pid_file.display()));
+    let err = tokio::time::timeout(
+        Duration::from_secs(10),
+        run_bounded(cmd, Duration::from_secs(1)),
+    )
+    .await
+    .expect("the pipes must be bounded by the timeout")
+    .unwrap_err();
+    assert!(format!("{err:#}").contains("did not finish within 1s"));
+    let grandchild = std::fs::read_to_string(&pid_file).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(
+        gone(grandchild.trim()).await,
+        "the child holding the pipe outlived the timeout"
+    );
+}
+
+/// Whether `pid` is gone, or a zombie waiting for init to reap it, within 5 s.
+#[cfg(unix)]
+async fn gone(pid: &str) -> bool {
+    for _ in 0..50 {
+        let out = std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", pid])
+            .output()
+            .unwrap();
+        let state = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if state.is_empty() || state.starts_with('Z') {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    false
+}
+
+/// The Windows uninstaller and the README repeat the pinned CLI version.
+#[test]
+fn the_copies_of_the_pinned_cli_match() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    for file in ["installer/windows/SealGateBeeper.iss", "README.md"] {
+        let text = std::fs::read_to_string(root.join(file)).unwrap();
+        assert!(
+            text.contains(&format!("npx -y {SKILLS_CLI} remove {SKILL_NAME} -g -y")),
+            "{file} names another skills CLI version"
+        );
+    }
 }

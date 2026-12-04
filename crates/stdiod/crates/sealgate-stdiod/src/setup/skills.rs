@@ -278,32 +278,35 @@ async fn run_bounded(mut cmd: tokio::process::Command, timeout: Duration) -> Res
     let mut child = cmd
         .spawn()
         .map_err(|e| anyhow!("could not start it (is Node installed?): {e}"))?;
-    let stdout = read_all(child.stdout.take());
-    let stderr = read_all(child.stderr.take());
+    let mut stdout = read_all(child.stdout.take());
+    let mut stderr = read_all(child.stderr.take());
     let pid = child.id();
     set_in_flight(pid);
-    // Wait on `child` by reference: on a timeout it must still be alive (and
-    // not yet killed by `kill_on_drop`) while the tree kill looks for its
-    // descendants, or `taskkill /T` finds no tree to end.
-    let status = tokio::time::timeout(timeout, child.wait()).await;
-    set_in_flight(None);
-    let status = match status {
-        Ok(status) => status?,
-        Err(_) => {
-            if let Some(pid) = pid {
-                crate::proc::kill_tree(pid).await;
-            }
-            let _ = child.kill().await;
-            stdout.abort();
-            stderr.abort();
-            bail!("did not finish within {}s", timeout.as_secs());
-        }
-    };
-    Ok(Output {
-        status,
-        stdout: stdout.await.unwrap_or_default(),
-        stderr: stderr.await.unwrap_or_default(),
+    // The bound covers the pipes too: a descendant that inherited one keeps
+    // it open after the root exits. Wait on `child` by reference, so on a
+    // timeout it is still alive (not yet killed by `kill_on_drop`) while the
+    // tree kill looks for its descendants, or `taskkill /T` finds no tree.
+    let finished = tokio::time::timeout(timeout, async {
+        let status = child.wait().await?;
+        Ok::<_, anyhow::Error>(Output {
+            status,
+            stdout: (&mut stdout).await.unwrap_or_default(),
+            stderr: (&mut stderr).await.unwrap_or_default(),
+        })
     })
+    .await;
+    if let Ok(output) = finished {
+        set_in_flight(None);
+        return output;
+    }
+    if let Some(pid) = pid {
+        crate::proc::kill_tree(pid).await;
+    }
+    set_in_flight(None);
+    let _ = child.kill().await;
+    stdout.abort();
+    stderr.abort();
+    bail!("did not finish within {}s", timeout.as_secs())
 }
 
 /// Read a child's pipe to the end in the background.

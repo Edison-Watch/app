@@ -84,6 +84,7 @@ case "$1" in
   --version) echo "sealgate-stdiod ${STUB_VERSION:-0.0.1}";;
   status)    exit 4;;
   setup)     [ -z "${STUB_OLD:-}" ] || exit 2;;  # a release before the skill commands
+  uninstall) [ -z "${STUB_FAIL:-}" ] || exit 1;;
 esac
 [ -z "${STUB_LOG:-}" ] || echo "$*" >>"$STUB_LOG"
 exit 0
@@ -239,6 +240,11 @@ check "uninstall removes the skill after the daemon is stopped" awk '
   /would run: sealgate-stdiod uninstall/ { stop = NR }
   /would run: sealgate-stdiod setup remove-skills/ { remove = NR }
   END { exit !(stop && remove && stop < remove) }' <<<"$out"
+: >"$log"
+HOME="$skills_home" XDG_CONFIG_HOME="$skills_home/.config" NO_COLOR=1 STUB_FAIL=1 STUB_LOG="$log" \
+  PATH="$skills_home/.local/bin:$PATH" bash "$SCRIPT" uninstall --yes </dev/null >/dev/null 2>&1; rc=$?
+check "a failed daemon uninstall fails the script and leaves the skill alone" \
+  bash -c '[ "$1" -ne 0 ] && ! grep -q remove-skills "$2"' _ "$rc" "$log"
 
 echo
 if [ "$FAILURES" -gt 0 ]; then echo "$FAILURES check(s) failed"; exit 1; fi

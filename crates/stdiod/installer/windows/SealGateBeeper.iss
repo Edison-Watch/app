@@ -1885,7 +1885,17 @@ begin
       { Remove the agent skill once the daemon is stopped, so it cannot add
         it back, and before the files go: it runs npx from the bundled Node.
         Best effort, and a no-op unless SealGate installed the skill. }
-      Exec(DaemonExe(), 'setup remove-skills', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+      if not Exec(DaemonExe(), 'setup remove-skills', '', SW_HIDE, ewWaitUntilTerminated, ResultCode)
+        or (ResultCode <> 0) then
+      begin
+        { The program goes next, so its record of the skill cannot help a
+          later removal: name the command that removes it by hand. }
+        Log('setup remove-skills failed: ' + IntToStr(ResultCode));
+        if not UninstallSilent() then
+          MsgBox('SealGate could not remove its skill from your AI agents. ' +
+            'To remove it yourself, run:' + #13#10#13#10 +
+            'npx -y skills@1.10.1 remove sealgate-gateway -g -y', mbInformation, MB_OK);
+      end;
       { After the removal: --purge deletes the record of what it installed.
         A second uninstall is harmless. }
       if UninstallData then

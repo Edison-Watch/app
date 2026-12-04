@@ -1847,10 +1847,12 @@ ensure_agent_skill() {
     info "skipped (--no-skills): neither this script nor the daemon installs it"
     return 0
   fi
-  if ! stdiod_has_skills; then
-    warn "this sealgate-stdiod predates the agent skill, so it was not installed; update it: $PROG update"
-    return 0
-  fi
+  local has=0; stdiod_has_skills || has=$?
+  case "$has" in
+    0) ;;
+    127) warn "sealgate-stdiod is not on PATH, so the agent skill was not installed; the daemon installs it when it next starts"; return 0;;
+    *) warn "this sealgate-stdiod predates the agent skill, so it was not installed; update it: $PROG update"; return 0;;
+  esac
   local rc
   run sealgate-stdiod setup install-skills >&2 && rc=0 || rc=$?
   case "$rc" in
@@ -1866,20 +1868,24 @@ ensure_agent_skill() {
 # that cannot record it predates the hook too.
 record_skill_opt_out() {
   [ "$NO_SKILLS" -eq 1 ] || return 0
-  if ! stdiod_has_skills; then
-    info "--no-skills: this sealgate-stdiod predates the agent skill and does not install it"
-    return 0
-  fi
+  local has=0; stdiod_has_skills || has=$?
+  case "$has" in
+    0) ;;
+    127) warn "could not record --no-skills: sealgate-stdiod is not on PATH; record it with: sealgate-stdiod setup install-skills --skip"; return 0;;
+    *) info "--no-skills: this sealgate-stdiod predates the agent skill and does not install it"; return 0;;
+  esac
   run sealgate-stdiod setup install-skills --skip >&2 \
     || warn "could not record --no-skills; to record it later: sealgate-stdiod setup install-skills --skip"
 }
 
-# Whether this sealgate-stdiod has the skill commands. Asked up front because
-# an older one exits 2 for the unknown subcommand, the same code as "no AI
-# agent found". Dry runs execute nothing, so they assume it does.
+# Whether this sealgate-stdiod has the skill commands: 0 yes, 1 it predates
+# them, 127 it is not on PATH. Asked up front because an older one exits 2 for
+# the unknown subcommand, the same code as "no AI agent found". Dry runs
+# execute nothing, so they assume it does.
 stdiod_has_skills() {
   [ "$DRY_RUN" -eq 1 ] && return 0
-  sealgate-stdiod setup install-skills --help >/dev/null 2>&1
+  command -v sealgate-stdiod >/dev/null 2>&1 || return 127
+  sealgate-stdiod setup install-skills --help >/dev/null 2>&1 || return 1
 }
 
 # ===========================================================================
@@ -2176,11 +2182,12 @@ cmd_uninstall() {
   confirm "withdraw the '$SERVER_NAME' request/server and remove the stdiod supervisor unit?" || die "aborted" ""
   command -v sealgate-stdiod >/dev/null 2>&1 && {
     run sealgate-stdiod server remove "$SERVER_NAME" || true
+    run sealgate-stdiod uninstall \
+      || die "sealgate-stdiod uninstall failed (see above), so the daemon may still run" \
+             "fix the error above, then re-run: $PROG uninstall"
     # Remove the skill after the daemon is stopped, so it cannot add it back.
     # Best effort, and a no-op unless SealGate installed the skill.
-    if run sealgate-stdiod uninstall; then
-      run sealgate-stdiod setup remove-skills >&2 || true
-    fi
+    run sealgate-stdiod setup remove-skills >&2 || true
   }
   # Beeper's MCP proxy keeps SealGate's sign-in to Beeper here. Useless without
   # the daemon, and a stale one breaks the next install's approval.

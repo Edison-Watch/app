@@ -1935,9 +1935,9 @@ function Write-Result {
 function Ensure-AgentSkill {
     Step 'SealGate agent skill'
     if ($script:NO_SKILLS) { Info 'skipped (--no-skills): neither this script nor the daemon installs it'; return }
-    if (-not (Test-StdiodHasSkills)) {
-        Warn "this sealgate-stdiod predates the agent skill, so it was not installed; update it: $($script:RERUN) update"
-        return
+    switch (Test-StdiodHasSkills) {
+        'missing' { Warn 'sealgate-stdiod is not on PATH, so the agent skill was not installed; the daemon installs it when it next starts'; return }
+        'old' { Warn "this sealgate-stdiod predates the agent skill, so it was not installed; update it: $($script:RERUN) update"; return }
     }
     $rc = Invoke-Live 'sealgate-stdiod' @('setup', 'install-skills')
     switch ($rc) {
@@ -1953,25 +1953,26 @@ function Ensure-AgentSkill {
 # that cannot record it predates the hook too.
 function Save-SkillOptOut {
     if (-not $script:NO_SKILLS) { return }
-    if (-not (Test-StdiodHasSkills)) {
-        Info '--no-skills: this sealgate-stdiod predates the agent skill and does not install it'
-        return
+    switch (Test-StdiodHasSkills) {
+        'missing' { Warn 'could not record --no-skills: sealgate-stdiod is not on PATH; record it with: sealgate-stdiod setup install-skills --skip'; return }
+        'old' { Info '--no-skills: this sealgate-stdiod predates the agent skill and does not install it'; return }
     }
     $rc = Invoke-Live 'sealgate-stdiod' @('setup', 'install-skills', '--skip')
     if ($rc -ne 0) { Warn 'could not record --no-skills; to record it later: sealgate-stdiod setup install-skills --skip' }
 }
 
-# Whether this sealgate-stdiod has the skill commands. Asked up front because
-# an older one exits 2 for the unknown subcommand, the same code as "no AI
-# agent found". Dry runs execute nothing, so they assume it does.
+# Whether this sealgate-stdiod has the skill commands: 'yes', 'old' (it
+# predates them) or 'missing' (not on PATH). Asked up front because an older
+# one exits 2 for the unknown subcommand, the same code as "no AI agent
+# found". Dry runs execute nothing, so they assume it does.
 function Test-StdiodHasSkills {
-    if ($script:DRY_RUN) { return $true }
-    if (-not (Test-Command 'sealgate-stdiod')) { return $false }
+    if ($script:DRY_RUN) { return 'yes' }
+    if (-not (Test-Command 'sealgate-stdiod')) { return 'missing' }
     $eap = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     try {
         $null = & sealgate-stdiod setup install-skills --help 2>&1
-        return ($LASTEXITCODE -eq 0)
+        if ($LASTEXITCODE -eq 0) { return 'yes' } else { return 'old' }
     } finally {
         $ErrorActionPreference = $eap
     }
@@ -2180,11 +2181,12 @@ function Invoke-CmdUninstall {
     if (-not (Confirm-Action "withdraw the '$($script:SERVER_NAME)' request/server and remove the stdiod Scheduled Task?")) { Die 'aborted' '' }
     if (Test-Command 'sealgate-stdiod') {
         $null = Invoke-Live 'sealgate-stdiod' @('server', 'remove', $script:SERVER_NAME)
+        if ((Invoke-Live 'sealgate-stdiod' @('uninstall')) -ne 0) {
+            Die 'sealgate-stdiod uninstall failed (see above), so the daemon may still run' "fix the error above, then re-run: $($script:RERUN) uninstall"
+        }
         # Remove the skill after the daemon is stopped, so it cannot add it
         # back. Best effort, and a no-op unless SealGate installed the skill.
-        if ((Invoke-Live 'sealgate-stdiod' @('uninstall')) -eq 0) {
-            $null = Invoke-Live 'sealgate-stdiod' @('setup', 'remove-skills')
-        }
+        $null = Invoke-Live 'sealgate-stdiod' @('setup', 'remove-skills')
     }
     # Beeper's MCP proxy keeps SealGate's sign-in to Beeper here. Useless
     # without the daemon, and a stale one breaks the next install's approval.
