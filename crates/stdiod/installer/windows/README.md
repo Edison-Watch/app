@@ -24,6 +24,12 @@ Build (Windows, Inno Setup 6.3+):
 ./build.ps1 -X64Exe <x64 sealgate-stdiod.exe> -Arm64Exe <arm64 sealgate-stdiod.exe> -Backend https://beeper.sealgate.ai
 ```
 
+It adds no step for SealGate's agent skill: once the PC is signed in, the
+daemon installs it on its own (see [Agent skill](../../README.md#agent-skill)),
+and the Finish page says so when sign-in was done. The uninstaller runs
+`sealgate-stdiod setup remove-skills` before `uninstall`, while the bundled Node
+is still there.
+
 CI builds it, installs it silently, checks and uninstalls it, and keeps the
 `.exe` as an artifact: the `installer-windows` job in
 `.github/workflows/stdiod-ci.yml`.

@@ -1308,6 +1308,12 @@ begin
       'Beeper is not connected yet because a step was skipped. Run SealGate for ' +
       'Beeper Setup again to finish.';
   end;
+  { Signed in, the daemon runs and installs SealGate's agent skill on its own
+    (sealgate-stdiod setup install-skills). }
+  if SignInDone then
+    WizardForm.FinishedLabel.Caption := WizardForm.FinishedLabel.Caption +
+      ' SealGate also adds its skill to the AI agents on this PC (to turn that ' +
+      'off: sealgate-stdiod setup install-skills --skip).';
   for I := RowSummary to RowSummary + 3 do
   begin
     case I - RowSummary of
@@ -1877,7 +1883,12 @@ begin
     if UninstallData then
       Params := 'uninstall --purge';
     if FileExists(DaemonExe()) then
+    begin
+      { Best effort, and a no-op unless SealGate installed its agent skill.
+        Before the files go: it runs npx from the bundled Node. }
+      Exec(DaemonExe(), 'setup remove-skills', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
       Exec(DaemonExe(), Params, '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    end;
     if UninstallData then
     begin
       { Beeper's MCP proxy keeps SealGate's sign-in to Beeper here. }

@@ -4,6 +4,8 @@
 //! page of its own while each one waits, and usable from the install scripts.
 //! Signing in (`login`) and the logon task (`install`) are existing commands;
 //! these are the steps that used to exist only in `scripts/install-beeper.*`.
+//! `install-skills` / `remove-skills` add or remove SealGate's agent skill
+//! (see [`skills`]), which the daemon also installs on its own.
 //!
 //! Every step prints readable lines, or with `--json` one JSON object per line
 //! (`kind` = ok | info | warn | action | progress | result), and exits with a
@@ -21,6 +23,7 @@ mod register;
 mod report;
 #[cfg(windows)]
 mod signature;
+pub mod skills;
 pub mod stepio;
 
 use std::time::Duration;
@@ -66,6 +69,28 @@ pub enum SetupCommand {
     /// dashboard first with `--open`. Exits 0 once approved, 3 when declined,
     /// 2 on timeout.
     WaitApproved(WaitApprovedArgs),
+    /// Install SealGate's agent skill (sealgate-gateway) for the AI agents on
+    /// this computer, with the pinned skills.sh CLI (`npx skills add ... -g
+    /// -y`), which sends skills.sh its anonymous install telemetry. The
+    /// daemon does this on its own once per version; `--skip` (or
+    /// SEALGATE_SKIP_SKILLS=1) turns that off. Exits 2 when no AI agent was
+    /// found.
+    InstallSkills(InstallSkillsArgs),
+    /// Remove the agent skill, if `install-skills` or the daemon installed
+    /// it. For uninstallers.
+    RemoveSkills(CommonArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct InstallSkillsArgs {
+    #[command(flatten)]
+    pub common: CommonArgs,
+    /// Do not install it, and keep the daemon from installing it.
+    #[arg(long, conflicts_with = "force")]
+    pub skip: bool,
+    /// Install again even when this version is already installed.
+    #[arg(long)]
+    pub force: bool,
 }
 
 #[derive(Debug, Args)]
@@ -120,11 +145,13 @@ pub async fn run(command: SetupCommand) -> i32 {
         SetupCommand::Status(a)
         | SetupCommand::InstallBeeper(a)
         | SetupCommand::Register(a)
-        | SetupCommand::OpenBeeper(a) => a.json,
+        | SetupCommand::OpenBeeper(a)
+        | SetupCommand::RemoveSkills(a) => a.json,
         SetupCommand::Approve(a) => a.common.json,
         SetupCommand::SignedIn(a) => a.common.json,
         SetupCommand::RestartBeeper(a) => a.common.json,
         SetupCommand::WaitApproved(a) => a.common.json,
+        SetupCommand::InstallSkills(a) => a.common.json,
     };
     let rep = Reporter::new(json);
     let outcome = match command {
@@ -140,6 +167,8 @@ pub async fn run(command: SetupCommand) -> i32 {
         SetupCommand::WaitApproved(a) => {
             register::wait_approved(&rep, Duration::from_secs(a.timeout), a.open).await
         }
+        SetupCommand::InstallSkills(a) => skills::run_install(&rep, a.skip, a.force).await,
+        SetupCommand::RemoveSkills(_) => skills::run_remove(&rep).await,
     };
     match outcome {
         Ok(code) => code,

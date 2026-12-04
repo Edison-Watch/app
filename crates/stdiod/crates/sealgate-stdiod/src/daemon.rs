@@ -110,6 +110,8 @@ pub async fn run(args: RunArgs) -> Result<()> {
     // servers can find version-manager node/npx (nvm/fnm/...) - the daemon's own
     // (systemd/launchd) PATH doesn't include shell-rc additions. See proc.rs.
     crate::proc::init_child_env().await;
+    // SealGate's agent skill, once per version, off the connection path.
+    crate::setup::skills::start_in_background();
 
     // The supervisor - and the broker handle the children depend on -
     // live across reconnects. ``apply_snapshot`` on each new WS will

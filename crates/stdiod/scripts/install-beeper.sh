@@ -37,6 +37,8 @@
 #      server (`sealgate-stdiod server add`, which requests admin approval).
 #   5. Prime the Beeper OAuth grant by driving one MCP handshake through the
 #      proxy, so the approval prompt fires now instead of at first daemon spawn.
+#   6. Install SealGate's agent skill for the AI agents on this machine
+#      (`sealgate-stdiod setup install-skills`; skip it with --no-skills).
 #
 # What still needs a human (each one printed with the exact action):
 #   A. Sign in to Beeper, enable MCP (Settings > Developers > MCP) so :23373
@@ -133,6 +135,7 @@ NO_OPEN=0            # pass through to `sealgate-stdiod login --no-open` for hea
 RELOGIN=0           # force a fresh `sealgate-stdiod login` even if already authorized
 NEW_DEVICE=0        # register as a new device instead of re-binding to this machine's record
 NO_PREAUTH=0        # skip the OAuth-grant priming step during install
+NO_SKILLS=0         # do not install SealGate's agent skill, and keep the daemon from it
 BEEPER_READY=0      # set by ensure_beeper_desktop when Beeper's client API answers
 PREAUTH_RETRIED=0   # prime_oauth_grant restarts Beeper and asks again at most once
 STDIOD_CONNECTED=0  # set by ensure_stdiod_supervised once the daemon registers
@@ -264,6 +267,7 @@ parse_flags() {
       # Implies --relogin: a new device record is pointless without a new login.
       --new-device)   NEW_DEVICE=1; RELOGIN=1; shift;;
       --no-preauth)   NO_PREAUTH=1; shift;;
+      --no-skills)    NO_SKILLS=1; shift;;
       --stdiod-tag)   needval $# "$1" "${2:-}"; STDIOD_TAG="$2"; shift 2;;
       --stdiod-prerelease) STDIOD_PRERELEASE=1; STDIOD_CHANNEL_SET=1; shift;;
       --stdiod-release)    STDIOD_PRERELEASE=0; STDIOD_CHANNEL_SET=1; shift;;
@@ -1826,6 +1830,22 @@ print_result() {
   fi
 }
 
+# SealGate's agent skill (sealgate-gateway), installed by the daemon for the
+# AI agents on this machine through the pinned skills.sh CLI. Best effort: on
+# a failure the daemon tries again when it next starts. --no-skills (or
+# SEALGATE_SKIP_SKILLS=1) records the opt-out instead, so the daemon skips it.
+ensure_agent_skill() {
+  step "SealGate agent skill"
+  local args=(setup install-skills) rc
+  [ "$NO_SKILLS" -eq 1 ] && args+=(--skip)
+  run sealgate-stdiod "${args[@]}" >&2 && rc=0 || rc=$?
+  case "$rc" in
+    0) [ "$NO_SKILLS" -eq 1 ] || info "skip it on this machine with: $PROG install --no-skills";;
+    2) ;;   # no AI agent found yet; the command said so
+    *) warn "could not install the agent skill now; the daemon tries again when it next starts";;
+  esac
+}
+
 # ===========================================================================
 # Subcommands
 # ===========================================================================
@@ -1870,6 +1890,7 @@ cmd_install() {
       prime_oauth_grant
     fi
   fi
+  ensure_agent_skill
 
   printf '\n%s%s== SealGate side wired ==%s\n' "$C_BOLD" "$C_GREEN" "$C_RESET" >&2
   log "remaining human steps are printed above as 'action:' lines."
@@ -1959,6 +1980,19 @@ doctor_stdiod_version() {
   fi
 }
 
+# One doctor line on SealGate's agent skill, read from the daemon's record of
+# it (skills.json next to config.toml). Informational, never fails doctor.
+doctor_agent_skill() {
+  local f; f="$(dirname "$(stdiod_config)")/skills.json"
+  if grep -q '"skip": true' "$f" 2>/dev/null; then
+    info "SealGate agent skill: skipped (--no-skills)"
+  elif grep -q '"installed"' "$f" 2>/dev/null; then
+    ok "SealGate agent skill installed"
+  else
+    info "SealGate agent skill not installed yet: the daemon installs it on start once an AI agent is present (or run: sealgate-stdiod setup install-skills)"
+  fi
+}
+
 cmd_doctor() {
   step "Doctor"
   local allgood=1
@@ -1998,6 +2032,7 @@ cmd_doctor() {
       *) warn "sealgate-stdiod status failed (exit $st)"; allgood=0;;
     esac
     doctor_stdiod_version
+    doctor_agent_skill
   fi
   # Only meaningful once the credential works: server_registered lists servers
   # over the same API, so with a dead credential it fails for auth reasons and
@@ -2098,6 +2133,8 @@ cmd_uninstall() {
   confirm "withdraw the '$SERVER_NAME' request/server and remove the stdiod supervisor unit?" || die "aborted" ""
   command -v sealgate-stdiod >/dev/null 2>&1 && {
     run sealgate-stdiod server remove "$SERVER_NAME" || true
+    # Best effort, and a no-op unless SealGate installed the skill.
+    run sealgate-stdiod setup remove-skills >&2 || true
     run sealgate-stdiod uninstall
   }
   # Beeper's MCP proxy keeps SealGate's sign-in to Beeper here. Useless without
@@ -2166,6 +2203,11 @@ Common flags (also settable as UPPER_SNAKE env vars):
                        before falling back to the manual steps (BEEPER_WAIT,
                        default $BEEPER_WAIT; 0 skips the wait)
   --no-preauth         Skip OAuth priming during install (prompt then fires at first spawn)
+  --no-skills          Do not install SealGate's agent skill (sealgate-gateway) for the
+                       AI agents on this machine, and keep the daemon from installing it
+                       (SEALGATE_SKIP_SKILLS=1 does the same). Without it, the daemon runs
+                       'npx skills@<pinned> add Edison-Watch/sealgate-mcp', which sends
+                       skills.sh its anonymous install telemetry.
   --no-open            Headless device auth: print the approval URL, do not open a browser
   --relogin            Force a fresh device authorization even if already authorized
   --new-device         Register as a NEW device instead of re-binding to the one
@@ -2240,7 +2282,7 @@ EOF
 subcmd_help() {
   case "$1" in
     install)  log "install - wire the SealGate side and print remaining human steps. Idempotent; safe to re-run."
-              log "  optional: --sg-backend, --no-open, --install-deps, --yes, --dry-run, --no-preauth, --oauth-wait,"
+              log "  optional: --sg-backend, --no-open, --install-deps, --yes, --dry-run, --no-preauth, --no-skills, --oauth-wait,"
               log "            --stdiod-tag <tag>, --from-source (build the daemon instead of downloading it).";;
     preauth)  log "preauth - drive one MCP handshake through 'npx $MCP_PKG' so Beeper raises its"
               log "  approve/deny prompt and caches the OAuth grant. Idempotent; optional --oauth-wait.";;
