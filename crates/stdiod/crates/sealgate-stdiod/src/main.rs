@@ -16,6 +16,7 @@ mod cli;
 mod config;
 mod daemon;
 mod daemon_auth;
+mod daemon_backoff;
 mod daemon_profiles;
 mod env_store;
 mod http;

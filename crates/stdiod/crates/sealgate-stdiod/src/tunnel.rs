@@ -65,6 +65,13 @@ impl SessionCloseError {
     pub fn needs_upgrade(&self) -> bool {
         matches!(self, Self::ProtocolVersionRejected { .. })
     }
+
+    /// The backend closed this connection because another one registered for
+    /// the same device (PROTOCOL.md T-01).
+    pub fn replaced(&self) -> bool {
+        matches!(self, Self::Closed { code: 1008, reason }
+            if reason.trim().eq_ignore_ascii_case("connection replaced"))
+    }
 }
 
 /// Stable handle to the daemon's outbound channel.
@@ -420,9 +427,11 @@ mod tests {
 
     #[test]
     fn unrelated_policy_closes_are_not_upgrade_signals() {
+        let replaced = session_close_error(CloseCode::Policy, "connection replaced".to_string());
+        assert!(!replaced.needs_upgrade());
+        assert!(replaced.replaced());
         assert!(
-            !session_close_error(CloseCode::Policy, "connection replaced".to_string())
-                .needs_upgrade()
+            !session_close_error(CloseCode::Normal, "connection replaced".to_string()).replaced()
         );
         assert!(
             !session_close_error(CloseCode::Policy, "expected client_hello".to_string())
