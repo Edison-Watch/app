@@ -194,11 +194,7 @@ fn replace_binary(exe: &Path, new_bytes: &[u8]) -> Result<()> {
         std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755))?;
     }
     // Refuse a binary that does not start here (wrong arch, truncated).
-    let runs = std::process::Command::new(&staged)
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
+    let runs = staged_binary_runs(&staged);
     if !runs {
         let _ = std::fs::remove_file(&staged);
         bail!("the downloaded binary does not run on this machine ('--version' failed)");
@@ -217,6 +213,27 @@ fn replace_binary(exe: &Path, new_bytes: &[u8]) -> Result<()> {
     #[cfg(not(windows))]
     std::fs::rename(&staged, exe).with_context(|| format!("replacing {}", exe.display()))?;
     Ok(())
+}
+
+/// Whether the staged binary starts and exits cleanly on `--version`.
+///
+/// On Unix the exec can fail with "text file busy" although the file was
+/// closed after the write: a child that another thread forked during the
+/// write holds a copy of the write descriptor until its own exec. That lasts
+/// microseconds, so the spawn is tried again for about a second before the
+/// binary is called broken.
+fn staged_binary_runs(staged: &Path) -> bool {
+    const TRIES: u32 = 50;
+    for attempt in 1..=TRIES {
+        match std::process::Command::new(staged).arg("--version").output() {
+            Ok(out) => return out.status.success(),
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt < TRIES => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(_) => return false,
+        }
+    }
+    false
 }
 
 /// Exes an earlier Windows update renamed aside while they were running.
@@ -596,5 +613,39 @@ mod tests {
             .collect();
         assert!(leftovers.is_empty(), "staged file left behind");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Other threads fork while the staged file is written, as parallel
+    /// tests and a busy daemon do. Each forked child briefly holds the write
+    /// descriptor, and the probe must not take that for a broken binary.
+    #[cfg(unix)]
+    #[test]
+    fn replace_survives_forks_from_other_threads() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let forkers: Vec<_> = (0..4)
+            .map(|_| {
+                let stop = stop.clone();
+                std::thread::spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        let _ = std::process::Command::new("true").output();
+                    }
+                })
+            })
+            .collect();
+        let dir = std::env::temp_dir().join(format!("stdiod-update-forks-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("sealgate-stdiod");
+        std::fs::write(&exe, "old").unwrap();
+        let script = b"#!/bin/sh\necho sealgate-stdiod 9.9.9\n";
+        let results: Vec<_> = (0..200).map(|_| replace_binary(&exe, script)).collect();
+        stop.store(true, Ordering::Relaxed);
+        for f in forkers {
+            f.join().unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        for r in results {
+            r.unwrap();
+        }
     }
 }
