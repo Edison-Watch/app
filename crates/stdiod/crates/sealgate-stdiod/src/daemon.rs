@@ -500,10 +500,11 @@ async fn run_one_session(
             Ok(HeartbeatEnd::Resumed) => Ok(SessionExit::Local),
             // An error, so that the reconnect backs off: a backend too slow to
             // answer pings must not be reconnected to at once (daemon_backoff.rs).
-            _ => Err(anyhow!(
+            Ok(HeartbeatEnd::Stale) => Err(anyhow!(
                 "no traffic from the backend for more than {}s",
                 HEARTBEAT_STALE_AFTER.as_secs()
             )),
+            Err(error) => Err(anyhow::Error::from(error).context("heartbeat task failed")),
         },
         _ = wait_for_connection_change(args, run_args, supervisor) => {
             info!("configuration changed; restarting authenticated session");

@@ -272,8 +272,9 @@ never written here; see PROTOCOL.md T-69.
 
 - Exponential backoff with jitter: 1s, 2s, 4s, 8s … capped at 120s, ±25% jitter
   on every wait to avoid a thundering herd against the backend after a deploy.
-- The backoff returns to 1s only after a session that completed the handshake
-  and then lasted 2 minutes. A session that dies sooner (stale heartbeat,
+- The backoff returns to 1s after a session that completed the handshake and
+  then lasted 2 minutes, or after an end with a local cause (a configuration
+  change, a resume from sleep). A session that dies sooner (stale heartbeat,
   close, error) backs off like a failed connect, and so does a session the
   backend closed as `connection replaced`, however long it lasted.
 - **Retry forever** on transient errors (network down, DNS failure, connection

@@ -21,12 +21,14 @@ pub(crate) const BACKOFF_MIN: Duration = Duration::from_secs(1);
 
 /// Ceiling of the curve (before jitter): 1, 2, 4, 8, 16, 32, 64, 120s.
 ///
-/// The cap is first reached 127s into an outage, so a backend restart or
-/// deploy shorter than about two minutes is retried exactly as fast as with a
-/// lower cap. After a longer outage a device returns at most one capped wait
-/// (150s with jitter, 60s on average) after the backend does. Against a
-/// backend that stays unhealthy, each device makes one attempt every two
-/// minutes, where the previous 30s cap allowed four.
+/// Attempts fall 1, 3, 7, 15, 31, 63 and 127s into an outage, then every two
+/// minutes. With the previous 30s cap they fell at 1, 3, 7, 15, 31, 61, 91 and
+/// 121s, so the first half minute is unchanged and an outage of one to two
+/// minutes can be noticed up to about 36s later (127s where it was 91s). After
+/// a longer outage a device returns at most one capped wait (150s with jitter,
+/// 60s on average) after the backend does. Against a backend that stays
+/// unhealthy, each device makes one attempt every two minutes, where the
+/// previous cap allowed four.
 pub(crate) const BACKOFF_MAX: Duration = Duration::from_secs(120);
 
 /// How long a session must last after `server_hello` before its end returns
