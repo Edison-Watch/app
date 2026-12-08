@@ -34,7 +34,7 @@ use crate::daemon_auth::{
     connection_error_message, is_auth_rejection, is_protocol_rejection, requires_child_reset,
     ResolveRunError, ResolvedRun,
 };
-use crate::daemon_backoff::{Backoff, SessionEnd, SessionExit};
+use crate::daemon_backoff::{Backoff, SessionClock, SessionEnd, SessionExit};
 use crate::daemon_profiles::wait_for_shutdown;
 use crate::env_store::EnvStore;
 use crate::power::controller::{KeepAwake, ReportTarget};
@@ -128,10 +128,9 @@ pub(crate) async fn run_backend(args: RunArgs, signal: watch::Receiver<bool>) ->
 
     let mut backoff = Backoff::new();
     loop {
-        // Set on server_hello: when this session's handshake completed.
-        let handshake = OnceLock::new();
+        let clock = SessionClock::new();
         let result = tokio::select! {
-            result = run_one_session(&resolved, &args, supervisor.clone(), &outgoing, &writer, &keep_awake, &handshake) => result,
+            result = run_one_session(&resolved, &args, supervisor.clone(), &outgoing, &writer, &keep_awake, &clock) => result,
             _ = &mut shutdown_signal => {
                 outgoing.clear();
                 supervisor.lock().await.shutdown_children().await;
@@ -169,7 +168,7 @@ pub(crate) async fn run_backend(args: RunArgs, signal: watch::Receiver<bool>) ->
             backoff.reset();
             None
         } else {
-            let end = SessionEnd::classify(&result, handshake.get().map(Instant::elapsed));
+            let end = SessionEnd::classify(&result, clock.connected_for().await);
             if end == SessionEnd::Replaced {
                 warn!(
                     device_id = %resolved.device_id,
@@ -383,7 +382,7 @@ impl Drop for SessionTasks {
 
 /// One connect + drain pass. Returns Ok when the WS closed without a reason
 /// or this machine ended the session, Err on a connect failure, a close with
-/// a reason or a dead connection. `handshake` is set on `server_hello`.
+/// a reason or a dead connection. `clock.handshake` is set on `server_hello`.
 async fn run_one_session(
     args: &ResolvedRun,
     run_args: &RunArgs,
@@ -391,7 +390,7 @@ async fn run_one_session(
     outgoing: &OutgoingHandle,
     writer: &StateWriter,
     keep_awake: &KeepAwake,
-    handshake: &OnceLock<Instant>,
+    clock: &SessionClock,
 ) -> Result<SessionExit> {
     let ws = tunnel::connect(&args.backend, &args.credential, &args.device_id).await?;
     // The WS upgrade means auth + the org feature flag passed, but the state
@@ -444,7 +443,8 @@ async fn run_one_session(
 
     // Heartbeat. ``last_pong`` is bumped by every inbound frame (Pong or
     // anything else - any traffic means the backend is alive).
-    let last_pong = Arc::new(Mutex::new(Instant::now()));
+    let (handshake, last_pong) = (&clock.handshake, clock.last_inbound.clone());
+    *last_pong.lock().await = Instant::now();
     let mut hb_task = {
         let outgoing = outgoing.clone();
         let last_pong = last_pong.clone();

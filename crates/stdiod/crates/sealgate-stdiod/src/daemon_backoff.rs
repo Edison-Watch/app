@@ -9,9 +9,11 @@
 //! about once a second by every device, which keeps it overloaded.
 
 use std::hash::{BuildHasher, Hasher};
-use std::time::Duration;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
+use tokio::sync::Mutex;
 
 use crate::tunnel::SessionCloseError;
 
@@ -41,6 +43,34 @@ pub(crate) const STABLE_SESSION_AFTER: Duration = Duration::from_secs(120);
 /// included, so a fleet that lost its backend at one moment spreads out.
 const JITTER_PERCENT: u64 = 25;
 
+/// When one session completed its handshake and when it last heard from the
+/// backend.
+pub(crate) struct SessionClock {
+    /// Set on `server_hello`.
+    pub(crate) handshake: OnceLock<Instant>,
+    /// Bumped by every inbound frame.
+    pub(crate) last_inbound: Arc<Mutex<Instant>>,
+}
+
+impl SessionClock {
+    pub(crate) fn new() -> Self {
+        Self {
+            handshake: OnceLock::new(),
+            last_inbound: Arc::new(Mutex::new(Instant::now())),
+        }
+    }
+
+    /// From `server_hello` to the last inbound frame, or `None` when the
+    /// handshake never completed. The silence before a stale teardown is not
+    /// time the session was healthy, so it does not count.
+    pub(crate) async fn connected_for(&self) -> Option<Duration> {
+        let heard = *self.last_inbound.lock().await;
+        self.handshake
+            .get()
+            .map(|hello| heard.saturating_duration_since(*hello))
+    }
+}
+
 /// How `run_one_session` returned without an error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SessionExit {
@@ -62,13 +92,15 @@ pub(crate) enum SessionEnd {
     /// reconnect evicts it in turn, so this end always backs off, however
     /// long the session lasted.
     Replaced,
-    /// Any other end, connect errors included. `connected_for` is the time
-    /// since `server_hello`, or `None` when the handshake never completed.
+    /// Any other end, connect errors included. `connected_for` is the time from
+    /// `server_hello` to the last inbound frame, or `None` when the handshake
+    /// never completed.
     Remote { connected_for: Option<Duration> },
 }
 
 impl SessionEnd {
-    /// `connected_for` is the time since this session's `server_hello`.
+    /// `connected_for` runs from this session's `server_hello` to its last
+    /// inbound frame, so the silence before a stale teardown does not count.
     pub(crate) fn classify(result: &Result<SessionExit>, connected_for: Option<Duration>) -> Self {
         match result {
             Ok(SessionExit::Local) => Self::Local,
@@ -298,5 +330,26 @@ mod tests {
         assert!(waits
             .iter()
             .all(|wait| (90..=150).contains(&wait.as_secs())));
+    }
+
+    #[tokio::test]
+    async fn the_silence_before_a_stale_teardown_is_not_healthy_time() {
+        let clock = SessionClock::new();
+        assert_eq!(clock.connected_for().await, None, "no handshake yet");
+
+        let hello = Instant::now();
+        clock.handshake.set(hello).unwrap();
+        // Traffic for 90s, then nothing until the teardown: 90s, whenever it is read.
+        *clock.last_inbound.lock().await = hello + Duration::from_secs(90);
+        let connected_for = clock.connected_for().await;
+        assert_eq!(connected_for, Some(Duration::from_secs(90)));
+
+        let stale: Result<SessionExit> = Err(anyhow::anyhow!("no traffic"));
+        let mut backoff = Backoff::new();
+        backoff.after_session(SessionEnd::classify(&stale, connected_for));
+        assert!(
+            backoff.base > BACKOFF_MIN,
+            "a session healthy for 90s must back off"
+        );
     }
 }
