@@ -11,14 +11,16 @@
 //!    ``client_hello`` → spawn a heartbeat task → drain incoming frames
 //!    until the WS closes.
 //! 3. On disconnect we clear the handle (so children drop frames silently
-//!    until reconnect) and back off with exponential delay + jitter.
+//!    until reconnect) and back off with exponential delay + jitter. Only a
+//!    session that stayed healthy returns the delay to its floor (see
+//!    `daemon_backoff.rs`).
 //! 4. Auth failures (401/403) enter ``needs_reauth`` and wait for the
 //!    on-disk credential to change before reconnecting.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
-use anyhow::{bail, Result};
+use anyhow::{anyhow, bail, Result};
 use sealgate_tunnel_protocol::{
     ClientHello, DeviceSettingsUpdate, McpFrame, ServerHello, TunnelError, TunnelFrame,
     CAPABILITY_DEVICE_SETTINGS, PROTOCOL_VERSION,
@@ -32,6 +34,7 @@ use crate::daemon_auth::{
     connection_error_message, is_auth_rejection, is_protocol_rejection, requires_child_reset,
     ResolveRunError, ResolvedRun,
 };
+use crate::daemon_backoff::{Backoff, SessionEnd, SessionExit};
 use crate::daemon_profiles::wait_for_shutdown;
 use crate::env_store::EnvStore;
 use crate::power::controller::{KeepAwake, ReportTarget};
@@ -52,9 +55,6 @@ const HEARTBEAT_STALE_AFTER: Duration = Duration::from_secs(25);
 // Tear down immediately on resume instead of waiting it out.
 const HEARTBEAT_RESUME_GAP: Duration = Duration::from_secs(45);
 
-// Exponential backoff with jitter, capped so reconnects stay responsive.
-const BACKOFF_MIN: Duration = Duration::from_secs(1);
-const BACKOFF_MAX: Duration = Duration::from_secs(30);
 const CONFIG_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
 pub(crate) async fn run_backend(args: RunArgs, signal: watch::Receiver<bool>) -> Result<()> {
@@ -126,10 +126,12 @@ pub(crate) async fn run_backend(args: RunArgs, signal: watch::Receiver<bool>) ->
         env_store,
     )));
 
-    let mut backoff = BACKOFF_MIN;
+    let mut backoff = Backoff::new();
     loop {
+        // Set on server_hello: when this session's handshake completed.
+        let handshake = OnceLock::new();
         let result = tokio::select! {
-            result = run_one_session(&resolved, &args, supervisor.clone(), &outgoing, &writer, &keep_awake) => result,
+            result = run_one_session(&resolved, &args, supervisor.clone(), &outgoing, &writer, &keep_awake, &handshake) => result,
             _ = &mut shutdown_signal => {
                 outgoing.clear();
                 supervisor.lock().await.shutdown_children().await;
@@ -164,13 +166,20 @@ pub(crate) async fn run_backend(args: RunArgs, signal: watch::Receiver<bool>) ->
                     state.last_error = Some(message);
                 })
                 .await;
-            backoff = BACKOFF_MIN;
+            backoff.reset();
             None
         } else {
+            let end = SessionEnd::classify(&result, handshake.get().map(Instant::elapsed));
+            if end == SessionEnd::Replaced {
+                warn!(
+                    device_id = %resolved.device_id,
+                    "another connection took over this device id; check for a second \
+                     daemon process or a second profile logged in to the same backend"
+                );
+            }
             match &result {
-                Ok(()) => {
-                    info!("WS session ended cleanly; reconnecting");
-                    backoff = BACKOFF_MIN;
+                Ok(_) => {
+                    info!(?end, "WS session ended; reconnecting");
                     writer
                         .update(|state| {
                             state.connection_state = ConnectionState::Reconnecting;
@@ -189,7 +198,7 @@ pub(crate) async fn run_backend(args: RunArgs, signal: watch::Receiver<bool>) ->
                         .await;
                 }
             }
-            Some(jittered(backoff))
+            Some(backoff.after_session(end))
         };
         if let Some(delay) = wait_limit {
             info!(?delay, "waiting before reconnect");
@@ -233,11 +242,9 @@ pub(crate) async fn run_backend(args: RunArgs, signal: watch::Receiver<bool>) ->
             })
             .await;
         resolved = next;
-        backoff = if changed {
-            BACKOFF_MIN
-        } else {
-            (backoff * 2).min(BACKOFF_MAX)
-        };
+        if changed {
+            backoff.reset();
+        }
     }
 }
 
@@ -374,8 +381,9 @@ impl Drop for SessionTasks {
     }
 }
 
-/// One connect + drain pass. Returns Ok when the WS closed cleanly (we'll
-/// reconnect), Err on connect failure.
+/// One connect + drain pass. Returns Ok when the WS closed without a reason
+/// or this machine ended the session, Err on a connect failure, a close with
+/// a reason or a dead connection. `handshake` is set on `server_hello`.
 async fn run_one_session(
     args: &ResolvedRun,
     run_args: &RunArgs,
@@ -383,7 +391,8 @@ async fn run_one_session(
     outgoing: &OutgoingHandle,
     writer: &StateWriter,
     keep_awake: &KeepAwake,
-) -> Result<()> {
+    handshake: &OnceLock<Instant>,
+) -> Result<SessionExit> {
     let ws = tunnel::connect(&args.backend, &args.credential, &args.device_id).await?;
     // The WS upgrade means auth + the org feature flag passed, but the state
     // only flips to Connected on server_hello (see drain_incoming): the
@@ -481,28 +490,33 @@ async fn run_one_session(
     };
     tokio::select! {
         biased;
-        r = drain_incoming(supervisor.clone(), &mut incoming_rx, last_pong, writer, &hello_tx, &session) => match r {
+        r = drain_incoming(supervisor.clone(), &mut incoming_rx, last_pong, writer, &hello_tx, handshake, &session) => match r {
             Ok(()) => websocket_task_result(&mut ws_task).await,
             Err(error) => Err(error),
         },
-        result = &mut ws_task => match result {
-            Ok(result) => result,
-            Err(error) => Err(anyhow::Error::from(error).context("WebSocket task failed")),
-        },
-        _ = &mut hb_task => {
-            warn!("heartbeat: stale connection, tearing down session to reconnect");
-            Ok(())
+        result = &mut ws_task => websocket_task_result(async { result }).await,
+        end = &mut hb_task => match end {
+            // The machine slept: a local cause, which says nothing about the backend.
+            Ok(HeartbeatEnd::Resumed) => Ok(SessionExit::Local),
+            // An error, so that the reconnect backs off: a backend too slow to
+            // answer pings must not be reconnected to at once (daemon_backoff.rs).
+            _ => Err(anyhow!(
+                "no traffic from the backend for more than {}s",
+                HEARTBEAT_STALE_AFTER.as_secs()
+            )),
         },
         _ = wait_for_connection_change(args, run_args, supervisor) => {
             info!("configuration changed; restarting authenticated session");
-            Ok(())
+            Ok(SessionExit::Local)
         }
     }
 }
 
-async fn websocket_task_result(task: &mut tokio::task::JoinHandle<Result<()>>) -> Result<()> {
+async fn websocket_task_result(
+    task: impl std::future::Future<Output = Result<Result<()>, tokio::task::JoinError>>,
+) -> Result<SessionExit> {
     match task.await {
-        Ok(result) => result,
+        Ok(result) => result.map(|()| SessionExit::Closed),
         Err(error) => Err(anyhow::Error::from(error).context("WebSocket task failed")),
     }
 }
@@ -524,6 +538,7 @@ async fn drain_incoming(
     last_pong: Arc<Mutex<Instant>>,
     writer: &StateWriter,
     hello: &watch::Sender<bool>,
+    handshake: &OnceLock<Instant>,
     session: &SessionContext<'_>,
 ) -> Result<()> {
     while let Some(frame) = incoming_rx.recv().await {
@@ -591,6 +606,7 @@ async fn drain_incoming(
                         .session_started(session.target.clone(), sent);
                 }
                 sup.apply_snapshot(servers).await;
+                let _ = handshake.set(Instant::now());
                 hello.send_replace(true);
             }
             TunnelFrame::DesiredStateUpdate(update) => sup.apply_delta(update).await,
@@ -694,11 +710,19 @@ async fn drain_incoming(
     Ok(())
 }
 
+/// Why the heartbeat ended the session.
+enum HeartbeatEnd {
+    /// The machine resumed from sleep.
+    Resumed,
+    /// The backend sent nothing for longer than `HEARTBEAT_STALE_AFTER`.
+    Stale,
+}
+
 async fn heartbeat(
     outgoing: OutgoingHandle,
     last_pong: Arc<Mutex<Instant>>,
     keep_awake: KeepAwake,
-) {
+) -> HeartbeatEnd {
     let mut tick = tokio::time::interval(HEARTBEAT_INTERVAL);
     // ``MissedTickBehavior::Delay`` so we don't burst pings after a pause.
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -721,7 +745,7 @@ async fn heartbeat(
             // was a sleep, so it can tell "asleep" apart from "offline".
             keep_awake.note_resume();
             outgoing.clear();
-            return;
+            return HeartbeatEnd::Resumed;
         }
 
         let stale = {
@@ -742,26 +766,11 @@ async fn heartbeat(
             // the supervisor-level reconnect; for v1.1 we'll add an
             // explicit ws-close signal here.
             outgoing.clear();
-            return;
+            return HeartbeatEnd::Stale;
         }
         debug!("heartbeat: sending ping");
         outgoing.send(TunnelFrame::Ping(Default::default())).await;
     }
-}
-
-fn jittered(base: Duration) -> Duration {
-    // ±25% jitter, computed without bringing in a full RNG crate. Uses the
-    // process-monotonic nanos as a quick & dirty entropy source - fine for
-    // backoff dispersion.
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.subsec_nanos())
-        .unwrap_or(0) as u64;
-    let pct = (nanos % 51) as i64 - 25; // -25..=+25
-    let base_ms = base.as_millis() as i64;
-    let delta_ms = (base_ms * pct) / 100;
-    let final_ms = (base_ms + delta_ms).max(0) as u64;
-    Duration::from_millis(final_ms)
 }
 
 #[cfg(test)]

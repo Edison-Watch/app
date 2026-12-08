@@ -442,9 +442,10 @@ detection. The Rust daemon does not configure this today (see deltas).
 
 **T-59** A client MUST back off exponentially between reconnect attempts,
 doubling from a floor and capping at a ceiling, with jitter applied to each
-wait. The reference curve is 1s doubling to a 30s cap with plus or minus 25%
-jitter.
-*Source: `daemon.rs::BACKOFF_MIN`, `daemon.rs::BACKOFF_MAX`, `daemon.rs::jittered`.*
+wait, the capped one included. The reference curve is 1s doubling to a 120s cap
+with plus or minus 25% jitter.
+*Source: `daemon_backoff.rs::BACKOFF_MIN`, `daemon_backoff.rs::BACKOFF_MAX`,
+`daemon_backoff.rs::jittered`.*
 
 **T-60** A client MUST retry forever on transient failures: DNS failure,
 connection refused, TLS failure, a 5xx on the upgrade, and any close that is not
@@ -489,9 +490,18 @@ It MUST also switch to the matching per-installation value store.
 `daemon.rs::Supervisor::switch_env_store`.*
 
 **T-66** A client MUST reset its backoff to the floor when the connection
-configuration changes or a session ends cleanly, so a fresh login reconnects
-immediately.
-*Source: `daemon.rs::run` (`backoff = BACKOFF_MIN`).*
+configuration changes, so a fresh login reconnects immediately. Otherwise it
+MUST reset the backoff only after a session that received `server_hello` and
+then lasted a minimum time (120s in the reference client). A session that ends
+sooner MUST advance the backoff like a failed connect, whether it ended with a
+close, an error or a stale heartbeat (T-55): a backend that accepts connections
+and then answers too slowly would otherwise be reconnected to about once a
+second by every device. A 1008 `connection replaced` close (T-01) MUST advance
+the backoff however long the session lasted, because the reconnect evicts the
+connection that replaced it. A client MAY start from the floor after it ended
+the session itself for a local reason, such as a resume from sleep (T-57).
+*Source: `daemon_backoff.rs::SessionEnd`, `daemon_backoff.rs::Backoff`,
+`daemon_backoff.rs::STABLE_SESSION_AFTER`.*
 
 ---
 
@@ -666,7 +676,7 @@ golden fixture.
 | Version types are generated from JSON Schema via `schemars`/`typify` | Both Rust and pydantic types are hand-written and kept in step by `check_tunnel_protocol_schema.py` |
 | WS Ping every 15s, close if no Pong within 10s | Application-level `ping` frames every 15s; staleness declared after 25s of *any* silence (`HEARTBEAT_STALE_AFTER`) |
 | TCP keepalive is enabled | Not configured; `tokio-tungstenite` defaults apply (T-58) |
-| Backoff caps at 60s | Caps at 30s (`BACKOFF_MAX`) |
+| Backoff caps at 60s | Caps at 120s (`BACKOFF_MAX`) |
 | Other 4xx backs off to a steady 60s | Classified as a transient `UpgradeRejected` and retried on the normal curve (T-63) |
 | `needs_reauth=true` / `needs_upgrade=true` in `state.json` | Values of the `connection_state` enum, not boolean fields (T-68) |
 | `state.json` example fields | The real struct also has `device_id` and `generation` (T-67) |
