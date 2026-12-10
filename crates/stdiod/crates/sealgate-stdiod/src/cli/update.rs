@@ -623,6 +623,10 @@ mod tests {
     fn replace_survives_forks_from_other_threads() {
         use std::sync::atomic::{AtomicBool, Ordering};
         let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let dir = std::env::temp_dir().join(format!("stdiod-update-forks-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("sealgate-stdiod");
+        std::fs::write(&exe, "old").unwrap();
         let forkers: Vec<_> = (0..4)
             .map(|_| {
                 let stop = stop.clone();
@@ -633,10 +637,6 @@ mod tests {
                 })
             })
             .collect();
-        let dir = std::env::temp_dir().join(format!("stdiod-update-forks-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let exe = dir.join("sealgate-stdiod");
-        std::fs::write(&exe, "old").unwrap();
         let script = b"#!/bin/sh\necho sealgate-stdiod 9.9.9\n";
         let results: Vec<_> = (0..200).map(|_| replace_binary(&exe, script)).collect();
         stop.store(true, Ordering::Relaxed);
