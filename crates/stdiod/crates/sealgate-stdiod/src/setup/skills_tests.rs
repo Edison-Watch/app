@@ -135,7 +135,17 @@ async fn the_lock_keeps_a_second_run_out() {
     let held = try_lock(&path).unwrap().expect("first lock");
     assert!(try_lock(&path).unwrap().is_none());
     drop(held);
-    assert!(try_lock(&path).unwrap().is_some());
+    // A child that another test forked while the lock was held keeps a copy
+    // of the locked descriptor until its own exec, so allow it a moment.
+    let mut freed = false;
+    for _ in 0..50 {
+        if try_lock(&path).unwrap().is_some() {
+            freed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(freed, "the lock stayed held after its owner dropped it");
 }
 
 /// An install that started but did not finish may have written part of the
