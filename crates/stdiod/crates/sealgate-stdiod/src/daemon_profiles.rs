@@ -29,6 +29,9 @@ pub async fn run(args: RunArgs) -> Result<()> {
     // daemon runs (an uninstaller's purge) disconnects.
     let mut active: HashMap<String, watch::Sender<bool>> = HashMap::new();
     let mut poll = tokio::time::interval(PROFILE_POLL_INTERVAL);
+    // The last error from moving a root sign-in: the poll retries every
+    // second, so the same error is logged only once.
+    let mut migrate_error: Option<String> = None;
     let stop = crate::process_shutdown::wait();
     tokio::pin!(stop);
 
@@ -44,7 +47,16 @@ pub async fn run(args: RunArgs) -> Result<()> {
             _ = &mut stop => break Ok(()),
             _ = poll.tick() => {
                 // An older client can still sign in to the config root.
-                crate::profiles::migrate_root_logged();
+                match crate::profiles::migrate_root() {
+                    Ok(_) => migrate_error = None,
+                    Err(error) => {
+                        let error = format!("{error:#}");
+                        if migrate_error.as_deref() != Some(error.as_str()) {
+                            warn!(%error, "could not move the sign-in into its profile");
+                            migrate_error = Some(error);
+                        }
+                    }
+                }
                 match enabled_profiles() {
                     Ok(names) => {
                         active.retain(|name, stop| {

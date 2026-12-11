@@ -22,6 +22,7 @@ import {
   DESKTOP_INSTALLER_ID,
   desktopProfileArgs,
   findProfileForBackend,
+  getStdiodConfigRoot,
   hasDesktopInstallRecord,
   isDesktopProfileTurnedOff
 } from './profile'
@@ -206,6 +207,25 @@ export async function ensureBinary(): Promise<StdiodResult | null> {
     }
   }
   return null
+}
+
+// A desktop app from before profiles (0.6.26) left its sign-in in the config
+// root. stdiod moves it into the app's profile on every command, but with the
+// tunnel turned off nothing runs stdiod, and the app would show "not signed
+// in". Run one cheap command on start to move it. Best effort.
+export async function moveRootSignIn(): Promise<void> {
+  if (dryRun() || !stdiodBinaryExists()) return
+  try {
+    await fs.access(join(getStdiodConfigRoot(), 'config.toml'))
+  } catch {
+    return
+  }
+  try {
+    const result = await runStdiod(['profiles'])
+    stdiodLog(`moved the root sign-in into its profile: exit ${result.code}`)
+  } catch (err) {
+    stdiodLog(`could not move the root sign-in: ${err}`)
+  }
 }
 
 export async function getStatus(): Promise<StdiodStatus> {

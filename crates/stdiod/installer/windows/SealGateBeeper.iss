@@ -323,6 +323,28 @@ begin
   Result := ExpandConstant('{%USERPROFILE}\.config\sealgate-stdiod');
 end;
 
+{ Whether stdiod has an install record matching Pattern (in its installs
+  folder, e.g. 'oneliner-*.json') other than this setup's and the desktop
+  app's. }
+function OtherInstallRecord(Pattern: String): Boolean;
+var
+  Found: TFindRec;
+  Id: String;
+begin
+  Result := False;
+  if not FindFirst(ConfigRoot() + '\installs\' + Pattern, Found) then
+    exit;
+  try
+    repeat
+      Id := ChangeFileExt(Found.Name, '');
+      if (Id <> INSTALLER_ID) and (Id <> 'desktop') then
+        Result := True;
+    until Result or not FindNext(Found);
+  finally
+    FindClose(Found);
+  end;
+end;
+
 #ifdef TakesOverOldEntry
 { An entry under the old shared AppId that really is this backend's copy:
   installed before the copies became separate products. It signed in to this
@@ -633,8 +655,7 @@ begin
   RegDeleteKeyIncludingSubkeys(HKCU, UNINSTALL_KEY + '\{#OldAppKey}');
   if OldDir = '' then
     exit;
-  if FileExists(ConfigRoot() + '\installs\oneliner-beeper.json') or
-    FileExists(ConfigRoot() + '\installs\oneliner-release.json') then
+  if OtherInstallRecord('oneliner-*.json') then
   begin
     DeleteFile(OldDir + '\unins000.exe');
     DeleteFile(OldDir + '\unins000.dat');
@@ -1992,8 +2013,9 @@ begin
     Top := DataBox.Top + DataBox.Height + ScaleY(8);
 
     BeeperBox := nil;
-    { Another copy (another backend) still connects Beeper: leave it. }
-    if HasBeeper and not OtherCopyInstalled() then
+    { Another setup or an install script (for any backend) still connects
+      Beeper: leave it. The desktop app does not use Beeper. }
+    if HasBeeper and not OtherCopyInstalled() and not OtherInstallRecord('*.json') then
     begin
       BeeperBox := TNewCheckBox.Create(Form);
       BeeperBox.Parent := Form;

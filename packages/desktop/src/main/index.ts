@@ -75,7 +75,7 @@ import { buildTrayMenuItems as buildTrayMenuItemsFromDeps } from './menus/trayMe
 import { integrateDesktopEntry } from './runtime/desktopIntegration'
 import { stageStdiodBinary } from './runtime/stdiodBinary'
 import { refreshStdiodStatusCache, startStdiodStatusCacheRefresh } from './stdiod/trayCache'
-import { uninstall as uninstallStdiod } from './stdiod/controller'
+import { moveRootSignIn, uninstall as uninstallStdiod } from './stdiod/controller'
 import { uninstallService as uninstallDetectord } from './detectord/controller'
 import { maybeRefreshStdiodInstall } from './stdiod/installRefresh'
 import { initQuitConfirmation } from './runtime/quitConfirmation'
@@ -506,7 +506,11 @@ app.whenReady().then(async () => {
 
   // The stdiod daemon survives app auto-updates as a stale launchd process;
   // restart it onto the freshly shipped binary when the bundle changed.
-  maybeRefreshStdiodInstall().catch((err) => console.error('[Stdiod] install refresh failed:', err))
+  // First move a sign-in that the app wrote before profiles into its profile.
+  moveRootSignIn()
+    .then(() => refreshStdiodStatusCache())
+    .then(() => maybeRefreshStdiodInstall())
+    .catch((err) => console.error('[Stdiod] install refresh failed:', err))
 
   // Install + launch the detector daemon on EVERY client run (not gated on
   // setup): the daemon owns detection/quarantine/install/hooks. Enrolls if
