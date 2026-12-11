@@ -182,7 +182,7 @@ async fn download(http: &reqwest::Client, url: &str) -> Result<Vec<u8>> {
 /// rewritten (rewriting a signed Mach-O in place gets it SIGKILLed). Windows
 /// cannot replace a running exe but can rename it, so the running one is
 /// moved aside first and deleted on a later run.
-fn replace_binary(exe: &Path, new_bytes: &[u8]) -> Result<()> {
+pub(crate) fn replace_binary(exe: &Path, new_bytes: &[u8]) -> Result<()> {
     let dir = exe
         .parent()
         .ok_or_else(|| anyhow!("{} has no parent directory", exe.display()))?;
@@ -384,7 +384,7 @@ pub async fn run(args: UpdateArgs) -> Result<()> {
 /// names, decoded from its format, not a search through the raw text: the
 /// Task Scheduler XML and the launchd plist escape `&`, `<` and `>`, so a path
 /// like `C:\Users\A&B\...` is stored as `A&amp;B` there.
-fn unit_runs(unit: &str, exe: &Path) -> bool {
+pub(crate) fn unit_runs(unit: &str, exe: &Path) -> bool {
     let Some(program) = unit_program(unit) else {
         return false;
     };

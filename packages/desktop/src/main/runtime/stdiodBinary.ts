@@ -5,6 +5,8 @@ import path from 'node:path'
 
 import { app } from 'electron'
 
+import { compareDaemonVersions, readDaemonVersionSync } from '../stdiod/daemonVersion'
+
 import { STDIOD, devDaemonCandidates, shippedExeName } from './daemonPaths'
 
 // Resolve the absolute path to the sealgate-stdiod binary as it ships inside the
@@ -73,7 +75,14 @@ export function stageStdiodBinary(): string {
   const dst = getStableLinuxBinaryPath()
   try {
     const needsCopy = !existsSync(dst) || !sameContents(src, dst)
-    if (needsCopy) {
+    // The bundled daemon carries the app's version. Running an older AppImage
+    // must not replace a newer daemon the systemd unit already runs.
+    const staged = needsCopy && existsSync(dst) ? readDaemonVersionSync(dst) : null
+    if (staged && compareDaemonVersions(staged, app.getVersion()) > 0) {
+      console.log(
+        `[stdiod] keeping ${dst} ${staged}: it is newer than this app's ${app.getVersion()}`
+      )
+    } else if (needsCopy) {
       mkdirSync(path.dirname(dst), { recursive: true })
       copyFileSync(src, dst)
       chmodSync(dst, 0o755)

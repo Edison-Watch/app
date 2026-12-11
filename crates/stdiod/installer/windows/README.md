@@ -15,7 +15,7 @@ alternative (`scripts/install-beeper.ps1`); both install into
 
 One setup program per deployment: the backend is compiled in (`-Backend`),
 since a downloaded `.exe` cannot tell where it came from. `/backend=URL` on the
-command line overrides it for testing. `/VERYSILENT` installs the files only.
+command line overrides it for testing. `/VERYSILENT` installs the files only. A silent uninstall (`unins000.exe /VERYSILENT`) removes this setup's sign-in and data, like the default in the uninstall window. Add `/KEEPDATA` to keep them: the sign-in is then turned off, and a later install turns it on again without a new approval.
 `-DebugUi` builds `SealGate-Beeper-Setup-debug.exe`, with a button that cycles the sign-in page through its versions (not signed in, signed in, signed in with an email) without a real sign-in.
 
 Build (Windows, Inno Setup 6.3+):

@@ -238,6 +238,12 @@ pub fn launch(app: &Path) -> std::io::Result<()> {
     };
     #[cfg(not(target_os = "macos"))]
     let mut command = std::process::Command::new(app);
+    // In Beeper's own folder: a process keeps its working folder open, and
+    // an inherited one (SealGate's install folder) could not be deleted by
+    // an uninstall for as long as Beeper runs.
+    if let Some(dir) = app.parent() {
+        command.current_dir(dir);
+    }
     command
         .stdin(Stdio::null())
         .stdout(Stdio::null())

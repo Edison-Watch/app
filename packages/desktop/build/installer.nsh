@@ -27,7 +27,9 @@
 ;   - stdiod: kill the process only, do NOT remove its task. Its self-heal
 ;     (maybeRefreshStdiodInstall) only re-installs when the task is ALREADY
 ;     registered, so removing it here would strand the daemon until the user
-;     re-enabled it by hand.
+;     re-enabled it by hand. Only the copy in $INSTDIR: the SealGate for
+;     Beeper setup installs its own sealgate-stdiod.exe elsewhere, and that
+;     one may be the daemon serving every profile.
 ;
 ; Best-effort throughout: every call is ignored on failure, so a fresh install
 ; (nothing running, no $INSTDIR yet) just no-ops through it.
@@ -45,7 +47,7 @@
   ; failed, the task name was unexpected, or the process outlived its task.
   nsExec::Exec 'taskkill /f /im sealgate-detectord.exe'
   Pop $0
-  nsExec::Exec 'taskkill /f /im sealgate-stdiod.exe'
+  nsExec::Exec `powershell -NoProfile -NonInteractive -Command "Get-Process sealgate-stdiod -ErrorAction SilentlyContinue | Where-Object { $$_.Path -eq '$INSTDIR\resources\bin\sealgate-stdiod.exe' } | Stop-Process -Force"`
   Pop $0
 
   Pop $0
@@ -58,33 +60,100 @@
   Sleep 1500
 !macroend
 
-; SealGate uninstall hook. Two independent opt-in prompts (default No = keep).
-; No-op on silent runs so auto-update keeps everything. Runs before the app files
-; are removed, so the daemon binary is still present for `uninstall --purge`.
+; electron-builder's check for a running app, in the installer and the
+; uninstaller: it kills every process that runs from $INSTDIR and waits until
+; none is left. stdiod and detectord run from $INSTDIR under scheduled tasks
+; that restart them after a failure, and a kill counts as one: the daemon
+; comes back, and a silent uninstall waits forever. So first end those tasks
+; (a clean end is not a failure), then run the usual check. The stdiod
+; uninstall step later moves the service to another SealGate install, or
+; removes the task; an update's new app starts it again.
+; electron-builder includes these only without a customCheckAppRunning, and
+; its _CHECK_APP_RUNNING below needs them.
+!ifndef GetProcessInfo
+  !include "getProcessInfo.nsh"
+  Var pid
+!endif
+
+!macro customCheckAppRunning
+  nsExec::Exec `"$PowerShellPath" -NoProfile -NonInteractive -Command "Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object { @($$_.Actions | Where-Object { $$_.Execute -and $$_.Execute.Trim([char]34).StartsWith('$INSTDIR\', 'CurrentCultureIgnoreCase') }).Count -gt 0 } | Stop-ScheduledTask -ErrorAction SilentlyContinue"`
+  Pop $0
+  Sleep 1000
+  !insertmacro IS_POWERSHELL_AVAILABLE
+  !insertmacro _CHECK_APP_RUNNING
+!macroend
+
+; After the files are in place: start the stdiod task again if it runs this
+; app's exe. customCheckAppRunning ended it cleanly, and a clean end does not
+; restart (only a failure does), so without this the tunnel stays down until
+; the next logon or app start. The task is not started if it is disabled or
+; gone (the tunnel is off).
+!macro customInstall
+  nsExec::Exec `powershell -NoProfile -NonInteractive -Command "Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object { $$_.State -eq 'Ready' -and @($$_.Actions | Where-Object { $$_.Execute -and $$_.Execute.Trim([char]34) -ieq '$INSTDIR\resources\bin\sealgate-stdiod.exe' }).Count -gt 0 } | Start-ScheduledTask -ErrorAction SilentlyContinue"`
+  Pop $0
+!macroend
+
+; SealGate uninstall hook. Each question defaults to Yes (remove the data).
+; A silent uninstall keeps the data, or removes it all with --delete-app-data
+; (electron-builder's own switch, which also deletes the app's userData). An
+; update runs the old version's
+; uninstaller with --updated: then it does nothing, so the update keeps
+; everything. A real uninstall, silent too (winget, MDM), always removes the
+; app's part of stdiod, since its exe goes with the app. Runs before the app
+; files are removed, so the daemon binary is still present.
 !macro customUnInstall
-  IfSilent sg_skip
+  ${if} ${isUpdated}
+    Goto sg_skip
+  ${endIf}
+
+  ; Silent: no questions. Remove the data only with --delete-app-data.
+  Var /GLOBAL sgRemoveData
+  StrCpy $sgRemoveData "0"
+  ClearErrors
+  ${GetParameters} $R0
+  ${GetOptions} $R0 "--delete-app-data" $R1
+  ${ifNot} ${Errors}
+    StrCpy $sgRemoveData "1"
+  ${endIf}
 
   ; Transient startup log - always removed on a real uninstall.
   Delete "$TEMP\sg-startup.log"
 
-  ; Stop + remove the stdiod daemon (scheduled task + its credentials/logs).
-  ; `uninstall --purge` handles the SID-named task (and the legacy name).
-  MessageBox MB_YESNO|MB_ICONQUESTION "Stop and remove the SealGate stdiod daemon (background tunnel + its saved credentials)?" /SD IDNO IDNO sg_skipDaemon
-    nsExec::ExecToLog '"$INSTDIR\resources\bin\sealgate-stdiod.exe" uninstall --purge'
-    RMDir /r "$PROFILE\.config\sealgate-stdiod"
-    RMDir /r "$PROFILE\.local\state\sealgate-stdiod"
-  sg_skipDaemon:
+  ; The app's part of stdiod, always: this exe goes with the app, so the
+  ; scheduled task must not keep pointing at it. `uninstall --installer
+  ; desktop` turns off the app's profile (or deletes it with --purge) and
+  ; stops the task, unless another SealGate install (the SealGate for Beeper
+  ; setup, an install script) remains: then the task moves to that install's
+  ; exe and keeps serving its profiles. Other profiles are never touched.
+  ${if} ${Silent}
+    StrCmp $sgRemoveData "1" sg_removeDaemonData sg_keepDaemonData
+  ${endIf}
+  MessageBox MB_YESNO|MB_ICONQUESTION "Also delete this app's saved sign-in for the SealGate tunnel (stdiod)? Sign-ins of other SealGate installs stay." IDNO sg_keepDaemonData
+  sg_removeDaemonData:
+    nsExec::ExecToLog '"$INSTDIR\resources\bin\sealgate-stdiod.exe" uninstall --installer desktop --removes-exe --purge'
+    Goto sg_daemonDone
+  sg_keepDaemonData:
+    nsExec::ExecToLog '"$INSTDIR\resources\bin\sealgate-stdiod.exe" uninstall --installer desktop --removes-exe'
+  sg_daemonDone:
 
   ; Stop + remove the detector daemon (scheduled task + its enrollment,
   ; seen-store, quarantine records, logs). `service uninstall --purge` handles
   ; the SID-named task (and the legacy name) and wipes its data dir.
-  MessageBox MB_YESNO|MB_ICONQUESTION "Stop and remove the SealGate detector daemon (background MCP monitor + its quarantine records)?" /SD IDNO IDNO sg_skipDetectord
+  ${if} ${Silent}
+    StrCmp $sgRemoveData "1" sg_removeDetectord sg_skipDetectord
+  ${endIf}
+  MessageBox MB_YESNO|MB_ICONQUESTION "Stop and remove the SealGate detector daemon (background MCP monitor + its quarantine records)?" IDNO sg_skipDetectord
+  sg_removeDetectord:
     nsExec::ExecToLog '"$INSTDIR\resources\bin\sealgate-detectord.exe" service uninstall --purge'
     RMDir /r "$APPDATA\sealgate-detectord"
   sg_skipDetectord:
 
   ; Remove all app data (userData under both name variants + the per-user dir).
-  MessageBox MB_YESNO|MB_ICONQUESTION "Remove all SealGate data (settings and logs)?" /SD IDNO IDNO sg_skipData
+  ${if} ${Silent}
+    StrCmp $sgRemoveData "1" sg_removeData sg_skipData
+  ${endIf}
+  MessageBox MB_YESNO|MB_ICONQUESTION "Remove all SealGate data (settings and logs)?" IDNO sg_skipData
+  sg_removeData:
     RMDir /r "$APPDATA\sealgate-client-2"
     RMDir /r "$LOCALAPPDATA\sealgate-client-2"
     RMDir /r "$APPDATA\SealGate"

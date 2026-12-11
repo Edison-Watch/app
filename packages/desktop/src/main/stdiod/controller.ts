@@ -18,6 +18,13 @@ import { join } from 'node:path'
 import { getStdiodBinaryPath, stdiodBinaryExists } from '../runtime/stdiodBinary'
 
 import { writeInstallStamp } from './installStamp'
+import {
+  DESKTOP_INSTALLER_ID,
+  desktopProfileArgs,
+  findProfileForBackend,
+  hasDesktopInstallRecord,
+  isDesktopProfileTurnedOff
+} from './profile'
 import { configFileExists, readStateFile } from './state'
 import { getStdiodLogDir, stdiodLog } from './stdiodLog'
 import type { StdiodErrorCode, StdiodLoginInput, StdiodResult, StdiodStatus } from './types'
@@ -219,7 +226,15 @@ export async function getStatus(): Promise<StdiodStatus> {
   // keep credentials around for a one-click re-enable, and state.json
   // can briefly disappear between sleep/wake cycles. Ask launchctl
   // directly - see isLaunchAgentLoaded() for cache details.
-  const installed = await isLaunchAgentLoaded()
+  // The service is shared: it keeps running for another install (a one-liner
+  // for another backend) after the app turns its own profile off or signs
+  // out. So the app's tunnel is on only with its own install record and its
+  // profile present and not turned off.
+  const installed =
+    (await isLaunchAgentLoaded()) &&
+    loggedIn &&
+    (await hasDesktopInstallRecord()) &&
+    !(await isDesktopProfileTurnedOff())
   const daemonRunning = typeof state?.pid === 'number' ? await isDaemonProcess(state.pid) : null
   return { binaryAvailable, installed, loggedIn, state, stateAgeMs: ageMs, daemonRunning }
 }
@@ -231,7 +246,14 @@ export async function install(): Promise<StdiodResult> {
   invalidateInstalledCache()
   stdiodLog(`install: binary=${getStdiodBinaryPath()}`)
   try {
-    const result = await runStdiod(['install'])
+    // Record the install as the desktop app's, for its own profile, so the
+    // Beeper setup or an install script can uninstall without stopping it.
+    const result = await runStdiod([
+      'install',
+      '--installer',
+      DESKTOP_INSTALLER_ID,
+      ...(await desktopProfileArgs())
+    ])
     stdiodLog(
       `install: exit=${result.code}${result.stderr.trim() ? ` stderr=${result.stderr.trim()}` : ''}`
     )
@@ -251,6 +273,31 @@ export async function install(): Promise<StdiodResult> {
   }
 }
 
+// Restart the registered daemon so it runs the binary now on disk. Used on
+// Linux after an app update, where `install` leaves a running unit alone.
+export async function restart(): Promise<StdiodResult> {
+  if (dryRun()) return { ok: true }
+  const missing = await ensureBinary()
+  if (missing) return missing
+  try {
+    const result = await runStdiod(['restart'])
+    stdiodLog(
+      `restart: exit=${result.code}${result.stderr.trim() ? ` stderr=${result.stderr.trim()}` : ''}`
+    )
+    if (result.code === 0) {
+      writeInstallStamp()
+      return { ok: true }
+    }
+    return {
+      ok: false,
+      errorCode: classifyError(result.stderr),
+      errorMessage: result.stderr.trim() || result.stdout.trim() || `exit ${result.code}`
+    }
+  } catch (err) {
+    return describeSpawnError('restart', err)
+  }
+}
+
 export async function login(input: StdiodLoginInput): Promise<StdiodResult> {
   if (dryRun()) return { ok: true }
   const missing = await ensureBinary()
@@ -259,7 +306,11 @@ export async function login(input: StdiodLoginInput): Promise<StdiodResult> {
   // observable via `ps`; v1 accepts that tradeoff because the alternative
   // (stdin) requires a daemon-side change and the window is short-lived.
   // A future hardening item is to teach the daemon to read from stdin.
+  // Without --profile, stdiod names the profile after the backend. An
+  // existing profile for the backend is reused whatever its name.
+  const profile = await findProfileForBackend(input.backend)
   const args = ['login', '--backend', input.backend, '--api-key', input.apiKey]
+  if (profile) args.push('--profile', profile)
   if (input.deviceId) args.push('--device-id', input.deviceId)
   if (input.deviceLabel) args.push('--device-label', input.deviceLabel)
   // Never log args: they carry the api key. Log only
@@ -281,17 +332,23 @@ export async function login(input: StdiodLoginInput): Promise<StdiodResult> {
   }
 }
 
+// Uninstall the desktop app's part only: its profile is deleted (purge) or
+// turned off, and the service keeps running while another SealGate install
+// (the Beeper setup, an install script) remains.
+// turnOff: the user switched the tunnel off. The app's profile is turned off
+// even when a one-liner set up the same profile, since it is one connection.
+// Without it (sign-out, reset) a profile another install uses stays on.
 export async function uninstall(
-  opts: { purge?: boolean; keepProfiles?: boolean } = {}
+  opts: { purge?: boolean; turnOff?: boolean } = {}
 ): Promise<StdiodResult> {
   if (dryRun()) return { ok: true }
   const missing = await ensureBinary()
   if (missing) return missing
   invalidateInstalledCache()
-  const args = ['uninstall']
+  const args = ['uninstall', '--installer', DESKTOP_INSTALLER_ID, ...(await desktopProfileArgs())]
   if (opts.purge) args.push('--purge')
-  if (opts.purge && opts.keepProfiles) args.push('--keep-profiles')
-  stdiodLog(`uninstall: purge=${Boolean(opts.purge)}`)
+  else if (opts.turnOff) args.push('--turn-off')
+  stdiodLog(`uninstall: purge=${Boolean(opts.purge)} turnOff=${Boolean(opts.turnOff)}`)
   try {
     const result = await runStdiod(args)
     stdiodLog(
@@ -330,9 +387,9 @@ export async function resetStdiod(input: StdiodLoginInput): Promise<StdiodResult
   const deviceLabel = input.deviceLabel ?? state?.device_label ?? undefined
   stdiodLog(`reset: starting (preserving deviceId=${deviceId ?? '(default)'})`)
 
-  // 1. Reset the default sign-in and logs while preserving named backend profiles.
-  //    This removes earlier client.log entries. Later reset steps recreate the log.
-  const torn = await uninstall({ purge: true, keepProfiles: true })
+  // 1. Delete the app's own profile. Other backends' profiles stay, and so
+  //    does the service while another install uses it.
+  const torn = await uninstall({ purge: true })
   if (!torn.ok) {
     stdiodLog(`reset: teardown failed: ${torn.errorCode ?? ''} ${torn.errorMessage ?? ''}`)
     return torn

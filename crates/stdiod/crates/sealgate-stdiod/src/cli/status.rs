@@ -57,26 +57,31 @@ pub fn run(_args: StatusArgs) -> Result<()> {
         "Supervisor unit: {}",
         supervisor_line(installed, loaded, running)
     );
-    println!("Config file:     {}", config_path_line());
-    println!("State file:      {}", state_path_line());
-    println!();
-
-    match State::load() {
-        Ok(s) => print_state(&s, running),
-        Err(_) => {
-            println!("Connection:      no state.json yet (daemon hasn't run, or supervisor not installed)");
-        }
-    }
-
-    if paths::profile_name().is_none() {
-        match paths::profile_names() {
-            Ok(names) if !names.is_empty() => println!(
-                "Backend profiles: {} (use `status --profile <name>`)",
-                names.join(", ")
-            ),
-            Ok(_) => {}
-            Err(error) => println!("Backend profiles: (unavailable: {error})"),
-        }
+    match paths::profile_name() {
+        Some(_) => print_profile(running),
+        None => match crate::profiles::list() {
+            Ok(profiles) if profiles.is_empty() => {
+                println!("Profiles:        none (run `sealgate-stdiod login --backend <url>`)");
+            }
+            Ok(profiles) => {
+                for profile in profiles {
+                    println!();
+                    println!(
+                        "Profile {} - {} ({})",
+                        profile.name,
+                        profile.label,
+                        profile.backend.as_deref().unwrap_or("no backend")
+                    );
+                    match State::load_from(&profile.dir.join("state.json")) {
+                        Ok(s) => print_state(&s, running, !profile.enabled),
+                        Err(_) => println!("Connection:      no state.json yet"),
+                    }
+                }
+                println!();
+                println!("Details of one profile: `sealgate-stdiod status --profile <name>`.");
+            }
+            Err(error) => println!("Profiles:        (unavailable: {error})"),
+        },
     }
 
     // Exit codes describe HEALTH; the line printed above describes the cause.
@@ -98,6 +103,21 @@ pub fn run(_args: StatusArgs) -> Result<()> {
         std::process::exit(code);
     }
     Ok(())
+}
+
+fn print_profile(running: bool) {
+    println!("Config file:     {}", config_path_line());
+    println!("State file:      {}", state_path_line());
+    println!();
+    let turned_off = paths::config_dir()
+        .map(|dir| crate::installs::is_disabled(&dir))
+        .unwrap_or(false);
+    match State::load() {
+        Ok(s) => print_state(&s, running, turned_off),
+        Err(_) => {
+            println!("Connection:      no state.json yet (daemon hasn't run, or supervisor not installed)");
+        }
+    }
 }
 
 /// The three failure shapes are distinguishable and each has its own fix, so
@@ -138,14 +158,19 @@ fn state_path_line() -> String {
     }
 }
 
-fn print_state(s: &State, running: bool) {
+fn print_state(s: &State, running: bool, turned_off: bool) {
     // If the supervisor isn't reporting a live PID, every field below
     // comes from a state.json that hasn't been rewritten since the
     // daemon's last run. Mark it as stale so callers don't read a
     // dead-since-Tuesday "Connection: connected" as current truth.
-    if !running {
+    if turned_off {
+        // The daemon still runs for other profiles, but it no longer connects
+        // this one, so its state.json is the last connection, not the current.
+        println!("(profile turned off - fields below are from its last connection; `login` or `install` turns it back on)");
+    } else if !running {
         println!("(daemon not currently running - fields below are from the last run)");
     }
+    let running = running && !turned_off;
 
     let conn = match s.connection_state {
         ConnectionState::Starting => "starting",

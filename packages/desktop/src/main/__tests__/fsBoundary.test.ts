@@ -32,6 +32,7 @@ const FS_ALLOWLIST: Record<string, string> = {
   'main/detectord/binary.ts': "the app's own bundled detectord binary (staging + hash)",
   'main/stdiod/controller.ts': "/dev/fd probe + SealGate's own stdiod state",
   'main/stdiod/state.ts': "SealGate's own stdiod state file",
+  'main/stdiod/profile.ts': "SealGate's own stdiod profile configs (which one is the app's)",
   'main/stdiod/installStamp.ts': "SealGate's own stdiod install stamp in userData",
   'main/stdiod/installRefresh.ts': "SealGate's own stdiod LaunchAgent plist",
   'main/stdiod/stdiodLog.ts': "SealGate's own stdiod log file"
@@ -45,6 +46,8 @@ const SUBPROCESS_ALLOWLIST: Record<string, string> = {
   'main/infra/setupConfig.ts': "`claude mcp list` - asks Claude Code for its own runtime MCP status; reads nothing itself",
   'main/detectord/controller.ts': 'runs the sealgate-detectord binary (service install/status)',
   'main/stdiod/controller.ts': 'runs the sealgate-stdiod binary + launchctl/schtasks/systemctl',
+  'main/stdiod/daemonVersion.ts':
+    '`sealgate-stdiod --version` on the registered or staged daemon, so the app never replaces a newer one',
   'main/stdiod/daemonProcess.ts':
     'tasklist (Windows) to confirm that the PID in the stdiod state file is sealgate-stdiod.exe'
 }

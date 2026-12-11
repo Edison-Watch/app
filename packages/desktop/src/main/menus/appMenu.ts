@@ -6,6 +6,7 @@ import { app, BrowserWindow, Menu } from 'electron'
 import type { MenuItemConstructorOptions } from 'electron'
 
 import { bootstrapDetectord } from '../detectord/bootstrap'
+import { reprovisionStdiodForActiveAccount } from '../stdiod/accountSwitch'
 import {
   DEBUG_ENV_NAMES,
   getBuildDefaultEnv,
@@ -57,6 +58,9 @@ export function buildAppMenu(deps: AppMenuDeps): Menu {
       // env's credentials, and its install step rewrites the sealgate entry
       // with the new URL. The daemon owns those config writes.
       const creds = getCredentialsForEnv(name)
+      // The local tunnel follows the switch, as on an account switch. Without
+      // a key for the new env it stays where it is.
+      if (creds?.apiKey) await reprovisionStdiodForActiveAccount()
       if (getMcpBaseUrl() && creds?.apiKey) {
         const outcome = await bootstrapDetectord().catch((err) => {
           deps.slog(`[env:switch] Failed to update MCP integrations: ${err}`)

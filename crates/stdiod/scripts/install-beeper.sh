@@ -76,11 +76,18 @@ export HOMEBREW_NO_ENV_HINTS="${HOMEBREW_NO_ENV_HINTS:-1}"
 # Defaults (every one overridable by flag or environment variable)
 # ---------------------------------------------------------------------------
 # A SealGate deployment serving this script (GET <dashboard>/install.sh) fills
-# these two in with its own address, so that copy installs for it with no
-# flags. The copy on GitHub keeps them unfilled and the defaults below apply.
+# these in with its own address and stdiod profile name, so that copy installs
+# for it with no flags. The copy on GitHub keeps them unfilled and the
+# defaults below apply.
 BAKED_BACKEND='__SEALGATE_BACKEND__'
 BAKED_SCRIPT_URL='__SEALGATE_SCRIPT_URL__'
+BAKED_PROFILE='__SEALGATE_PROFILE__'
 case "$BAKED_BACKEND" in __*) BAKED_BACKEND=""; BAKED_SCRIPT_URL="" ;; esac
+case "$BAKED_PROFILE" in __*) BAKED_PROFILE="" ;; esac
+# The stdiod profile this script signs in to: every backend has its own, so
+# installing for one backend never replaces the sign-in of another. Empty
+# until resolve_profile asks sealgate-stdiod for the backend's profile.
+SG_PROFILE="${SG_PROFILE:-$BAKED_PROFILE}"
 # An SG_BACKEND supplied through the environment is an explicit choice, exactly
 # like passing --sg-backend, so resolve_backend must not override it with the
 # device's saved session. So is fetching the script from a deployment.
@@ -257,6 +264,7 @@ parse_flags() {
   while [ $# -gt 0 ]; do
     case "$1" in
       --sg-backend)   needval $# "$1" "${2:-}"; SG_BACKEND="$2"; SG_BACKEND_SET=1; SG_BACKEND_FROM="--sg-backend"; shift 2;;
+      --sg-profile)   needval $# "$1" "${2:-}"; SG_PROFILE="$2"; shift 2;;
       --demo)         SG_BACKEND="https://demo-dashboard.sealgate.ai"; SG_BACKEND_SET=1; SG_BACKEND_FROM="--demo"; shift;;
       --release)      SG_BACKEND="https://dashboard.sealgate.ai"; SG_BACKEND_SET=1; SG_BACKEND_FROM="--release"; shift;;
       # A backend run from a checkout of the product repo (make dev / the
@@ -853,13 +861,16 @@ stdiod_update_hint() {
 # by the daemon itself (it reports the install source to the backend, so the
 # dashboard can tell an outdated device how to update).
 write_install_receipt() {
-  local tag="$1" bin="$2" dir
+  local tag="$1" bin="$2" dir channel=stable
   [ "$DRY_RUN" -eq 1 ] && return 0
+  # Not inline in a $( ): macOS bash 3.2 cannot parse a case pattern's lone ')'
+  # inside a command substitution, and the receipt was then never written.
+  case "$tag" in *-beta.*) channel=beta ;; esac
   dir="$(dirname "$(stdiod_config)")"
   mkdir -p "$dir" 2>/dev/null || return 0
   printf '{"source":"oneliner","tag":"%s","version":"%s","channel":"%s","repo":"%s","bin":"%s","script_url":"%s","installed_at":"%s"}\n' \
     "$(json_escape "$tag")" "$(json_escape "$(tag_version "$tag")")" \
-    "$(case "$tag" in *-beta.*) printf beta;; *) printf stable;; esac)" \
+    "$channel" \
     "$(json_escape "$STDIOD_REPO")" "$(json_escape "$bin")" "$(json_escape "$SCRIPT_URL")" \
     "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >"$dir/install-receipt.json" 2>/dev/null || true
 }
@@ -932,7 +943,7 @@ restart_stdiod_if_supervised() {
   local st
   sealgate-stdiod status >/dev/null 2>&1 && st=0 || st=$?
   [ "$st" -eq 4 ] && { info "no supervisor unit yet; 'install' registers one"; return 1; }
-  [ "$DRY_RUN" -eq 0 ] && rm -f "${SEALGATE_STDIOD_STATE:-$HOME/.config/sealgate-stdiod/state.json}"
+  [ "$DRY_RUN" -eq 0 ] && rm -f "$(stdiod_state)"
   run sealgate-stdiod restart || die "sealgate-stdiod restart failed" "check: sealgate-stdiod logs --follow"
   ok "daemon restarted"
   return 0
@@ -1458,7 +1469,7 @@ prime_oauth_grant() {
 # substring grep when jq is absent.
 server_registered() {
   command -v sealgate-stdiod >/dev/null 2>&1 || return 1
-  local json; json="$(sealgate-stdiod server list --json 2>/dev/null || true)"
+  local json; json="$(sd server list --json 2>/dev/null || true)"
   [ -n "$json" ] || return 1
   if command -v jq >/dev/null 2>&1; then
     printf '%s' "$json" | jq -e --arg n "$SERVER_NAME" 'any(.. | objects; .name? == $n)' >/dev/null 2>&1
@@ -1470,7 +1481,51 @@ server_registered() {
 # ---------------------------------------------------------------------------
 # Step 2 + 3: authorize this device and supervise the daemon
 # ---------------------------------------------------------------------------
-stdiod_config() { printf '%s' "${SEALGATE_STDIOD_CONFIG:-$HOME/.config/sealgate-stdiod/config.toml}"; }
+stdiod_root() { printf '%s' "$HOME/.config/sealgate-stdiod"; }
+
+# Set SG_PROFILE to the stdiod profile for SG_BACKEND: the one already signed
+# in to it, or the fixed name for the backend (dashboard.sealgate.ai ->
+# release, beeper.sealgate.ai -> beeper). stdiod owns that table. A daemon
+# from before profiles cannot answer, and the script then uses the single
+# sign-in in the config root as it always did.
+PROFILE_OK=0
+resolve_profile() {
+  [ "$PROFILE_OK" -eq 1 ] && return 0
+  # The profile asked for (baked, --sg-profile, SG_PROFILE), kept apart from
+  # SG_PROFILE so a later call can still use it after a failed one.
+  [ -n "${SG_PROFILE_WANTED+x}" ] || SG_PROFILE_WANTED="$SG_PROFILE"
+  command -v sealgate-stdiod >/dev/null 2>&1 || return 0
+  # Ask stdiod even when the profile is known: any of its commands first moves
+  # a sign-in an older version left in the config root into its profile, so
+  # the checks that read the files below find it there. A failure means a
+  # stdiod from before profiles: it has only the root sign-in, and it rejects
+  # --profile. Not cached, so the binary this script installs next is asked.
+  local name
+  if name="$(sealgate-stdiod profiles --name-for "$SG_BACKEND" 2>/dev/null)" && [ -n "$name" ]; then
+    PROFILE_OK=1
+    SG_PROFILE="${SG_PROFILE_WANTED:-$name}"
+  else
+    SG_PROFILE=""
+  fi
+}
+
+# The folder of this script's sign-in: its profile, or the config root.
+stdiod_dir() {
+  resolve_profile
+  if [ -n "$SG_PROFILE" ]; then printf '%s/profiles/%s' "$(stdiod_root)" "$SG_PROFILE"
+  else stdiod_root; fi
+}
+
+# sealgate-stdiod for this script's profile. Before the subcommand: a global
+# flag there cannot run into a subcommand's trailing arguments.
+sd() {
+  resolve_profile
+  if [ -n "$SG_PROFILE" ]; then sealgate-stdiod --profile "$SG_PROFILE" "$@"
+  else sealgate-stdiod "$@"; fi
+}
+
+stdiod_config() { printf '%s' "${SEALGATE_STDIOD_CONFIG:-$(stdiod_dir)/config.toml}"; }
+stdiod_state() { printf '%s' "${SEALGATE_STDIOD_STATE:-$(stdiod_dir)/state.json}"; }
 
 # True when config already holds a client credential from a prior browser login.
 # Says nothing about whether that credential still WORKS - see
@@ -1509,7 +1564,7 @@ stdiod_credential_state() {
     STDIOD_CRED_STATE="absent"
   elif ! command -v sealgate-stdiod >/dev/null 2>&1; then
     STDIOD_CRED_STATE="unknown"
-  elif out="$(sealgate-stdiod server list --json 2>&1)"; then
+  elif out="$(sd server list --json 2>&1)"; then
     STDIOD_CRED_STATE="live"
   elif printf '%s' "$out" | grep -qiE '\b401\b|unauthorized|invalid[-_ ]?token|token (expired|revoked)'; then
     STDIOD_CRED_STATE="dead"
@@ -1524,8 +1579,16 @@ stdiod_credential_state() {
 }
 
 # Echo the backend_url persisted in config (trailing slash stripped), or nothing.
+# Before the profile is known (resolve_backend, at startup): the only profile
+# when there is exactly one, else a sign-in still in the config root.
 stdiod_saved_backend() {
-  local f; f="$(stdiod_config)"
+  local f
+  if [ -n "$SG_PROFILE" ] || [ -n "${SEALGATE_STDIOD_CONFIG:-}" ]; then
+    f="$(stdiod_config)"
+  else
+    set -- "$(stdiod_root)"/profiles/*/config.toml
+    if [ "$#" -eq 1 ] && [ -f "$1" ]; then f="$1"; else f="$(stdiod_root)/config.toml"; fi
+  fi
   [ -f "$f" ] || return 0
   sed -n 's/^[[:space:]]*backend_url[[:space:]]*=[[:space:]]*"\{0,1\}\([^"]*\)"\{0,1\}.*/\1/p' \
     "$f" 2>/dev/null | head -n1 | sed 's:/*$::'
@@ -1584,7 +1647,9 @@ ensure_stdiod_auth() {
   step "SealGate device authorization (browser)"
   # Built once so the --dry-run preview is the command that would actually run,
   # flags included.
+  resolve_profile
   local args=(login --backend "$SG_BACKEND")
+  [ -n "$SG_PROFILE" ] && args=(--profile "$SG_PROFILE" "${args[@]}")
   [ "$NO_OPEN" -eq 1 ] && args+=(--no-open)
   [ "$NEW_DEVICE" -eq 1 ] && args+=(--new-device)
   if [ "$DRY_RUN" -eq 1 ]; then
@@ -1643,7 +1708,7 @@ ensure_stdiod_auth() {
 # first quote, so an escaped quote inside the value truncates it and JSON
 # escapes print raw.
 stdiod_state_field() {
-  local f="${SEALGATE_STDIOD_STATE:-$HOME/.config/sealgate-stdiod/state.json}"
+  local f; f="$(stdiod_state)"
   [ -f "$f" ] || return 0
   sed -n 's/.*"'"$1"'"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$f" | head -n1
 }
@@ -1673,8 +1738,14 @@ ensure_stdiod_supervised() {
   # a run before this login would be read as a live verdict and abort the wait
   # below while the new daemon was connecting normally. The daemon recreates it
   # on start; `sealgate-stdiod uninstall` removes it for the same reason.
-  [ "$DRY_RUN" -eq 0 ] && rm -f "${SEALGATE_STDIOD_STATE:-$HOME/.config/sealgate-stdiod/state.json}"
-  if ! run sealgate-stdiod install; then
+  [ "$DRY_RUN" -eq 0 ] && rm -f "$(stdiod_state)"
+  # Recorded as this script's install for its profile, so uninstalling it
+  # later leaves other SealGate installs (the desktop app, the other
+  # backend's script) and their profiles running.
+  resolve_profile
+  local install_args=(install)
+  [ -n "$SG_PROFILE" ] && install_args=(--profile "$SG_PROFILE" install --installer "oneliner-$SG_PROFILE")
+  if ! run sealgate-stdiod "${install_args[@]}"; then
     # The usual cause on macOS is the launchd session domain. The daemon loads
     # into gui/$UID when there is a desktop (Aqua) login and, on recent builds,
     # falls back to user/$UID otherwise so SSH works too. Older builds only try
@@ -1725,7 +1796,7 @@ stdiod_uid_suffix() {
 
 # Submit one server by name. Echoes the CLI output; returns its exit code.
 server_add() {
-  sealgate-stdiod server add "$1" --display-name "Beeper" \
+  sd server add "$1" --display-name "Beeper" \
     --command npx --arg=-y --arg="$MCP_PKG" ${MCP_ENDPOINT:+--arg="$MCP_ENDPOINT"} 2>&1
 }
 
@@ -1752,7 +1823,8 @@ submit_beeper_server() {
   resolve_mcp_endpoint
   [ -n "$MCP_ENDPOINT" ] && info "Beeper answers on a non-default port; the server command includes $MCP_ENDPOINT"
   if [ "$DRY_RUN" -eq 1 ]; then
-    run sealgate-stdiod server add "$SERVER_NAME" --display-name "Beeper" \
+    resolve_profile
+    run sealgate-stdiod ${SG_PROFILE:+--profile "$SG_PROFILE"} server add "$SERVER_NAME" --display-name "Beeper" \
       --command npx --arg=-y --arg="$MCP_PKG" ${MCP_ENDPOINT:+--arg="$MCP_ENDPOINT"}
     return 0
   fi
@@ -1795,7 +1867,7 @@ submit_beeper_server() {
     if name_taken "$out"; then
       ok "a request for '$tried' already exists on the backend"
       info "approve it in the dashboard if it is still pending"
-      info "if that request predates this script version its command may be stale; run 'sealgate-stdiod server remove $tried' and re-run install to resubmit"
+      info "if that request predates this script version its command may be stale; run 'sealgate-stdiod ${SG_PROFILE:+--profile $SG_PROFILE }server remove $tried' and re-run install to resubmit"
       return 0
     fi
     die "sealgate-stdiod server add failed for '$tried'" \
@@ -2179,13 +2251,31 @@ cmd_preauth() {
 cmd_mcp_url() { print_result; }
 
 cmd_uninstall() {
-  confirm "withdraw the '$SERVER_NAME' request/server and remove the stdiod supervisor unit?" || die "aborted" ""
-  local stop_failed=0
+  confirm "withdraw the '$SERVER_NAME' request/server and uninstall this install (the stdiod supervisor unit stays while another SealGate install uses it)?" || die "aborted" ""
+  local stop_failed=0 service_gone=1
   if command -v sealgate-stdiod >/dev/null 2>&1; then
-    run sealgate-stdiod server remove "$SERVER_NAME" || true
+    resolve_profile
+    run sealgate-stdiod ${SG_PROFILE:+--profile "$SG_PROFILE"} server remove "$SERVER_NAME" || true
+    if [ -n "$SG_PROFILE" ]; then
+      # Only this script's part: its profile is turned off, and the service
+      # keeps running while another SealGate install (the desktop app, the
+      # script for another backend) remains.
+      if run sealgate-stdiod --profile "$SG_PROFILE" uninstall --installer "oneliner-$SG_PROFILE"; then
+        # The skill belongs to the computer: remove it only once no service
+        # remains to add it back (status exit 4: not installed).
+        local st
+        sealgate-stdiod status >/dev/null 2>&1 && st=0 || st=$?
+        if [ "$st" -eq 4 ] || [ "$DRY_RUN" -eq 1 ]; then
+          run sealgate-stdiod setup remove-skills >&2 || true
+        else
+          service_gone=0
+        fi
+      else
+        stop_failed=1
+      fi
     # Remove the skill only once the daemon is stopped, so it cannot add it
     # back. Best effort, and a no-op unless SealGate installed the skill.
-    if run sealgate-stdiod uninstall; then
+    elif run sealgate-stdiod uninstall; then
       run sealgate-stdiod setup remove-skills >&2 || true
     else
       stop_failed=1
@@ -2196,8 +2286,11 @@ cmd_uninstall() {
   fi
   # Beeper's MCP proxy keeps SealGate's sign-in to Beeper here. Useless without
   # the daemon, and a stale one breaks the next install's approval. Removed
-  # even when the daemon did not stop, as before.
-  if [ -e "$HOME/.beeper-mcp-auth" ]; then
+  # even when the daemon did not stop, as before. Kept while the service runs
+  # for another install: its Beeper server signs in with this same file.
+  if [ "$service_gone" -eq 0 ]; then
+    log "kept $HOME/.beeper-mcp-auth: another SealGate install still runs the service"
+  elif [ -e "$HOME/.beeper-mcp-auth" ]; then
     run rm -rf "$HOME/.beeper-mcp-auth"
     [ "$DRY_RUN" -eq 1 ] || ok "removed $HOME/.beeper-mcp-auth"
   fi
@@ -2240,6 +2333,8 @@ Commands:
 
 Common flags (also settable as UPPER_SNAKE env vars):
   --sg-backend URL     SealGate backend        (SG_BACKEND, default $SG_BACKEND)
+  --sg-profile NAME    stdiod profile for this backend's sign-in (SG_PROFILE). By
+                       default the backend's own: release, beeper, demo, local.
   --demo               Shortcut for --sg-backend https://demo-dashboard.sealgate.ai (main deploy).
                        Also selects the DEMO daemon build (newest v*-beta.N).
   --release            Shortcut for --sg-backend https://dashboard.sealgate.ai (the default).

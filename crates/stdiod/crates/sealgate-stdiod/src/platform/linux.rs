@@ -176,6 +176,17 @@ pub fn install() -> Result<()> {
             String::from_utf8_lossy(&out.stderr).trim(),
         ));
     }
+    // `enable --now` leaves a running daemon alone, so a re-install that
+    // moved the service to another exe (another SealGate install) would keep
+    // the old process running. Restart it onto the unit as now written, as
+    // the macOS (bootout + bootstrap) and Windows installs do.
+    let out = systemctl(&["restart", UNIT_NAME])?;
+    if !out.status.success() {
+        return Err(anyhow!(
+            "systemctl --user restart {UNIT_NAME} failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim(),
+        ));
+    }
     info!(unit = UNIT_NAME, "systemd user service enabled and started");
     println!("Installed systemd user service: {}", unit.display());
     println!("Daemon is running. Tail logs with `sealgate-stdiod logs --follow`.");

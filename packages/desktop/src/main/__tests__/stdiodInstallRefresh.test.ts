@@ -11,6 +11,9 @@ let appVersion = '1.0.0'
 let binaryPath = '/Applications/SealGate.app/Contents/Resources/bin/sealgate-stdiod'
 let launchAgentLoaded = true
 const installMock = vi.fn(async () => ({ ok: true }) as const)
+const restartMock = vi.fn(async () => ({ ok: true }) as const)
+// Versions reported by `<binary> --version`, by path; missing means it does not run.
+let binaryVersions: Record<string, string> = {}
 
 vi.mock('electron', () => ({
   app: {
@@ -32,12 +35,22 @@ vi.mock('../runtime/stdiodBinary', () => ({
 
 vi.mock('../stdiod/controller', () => ({
   install: (...args: unknown[]) => installMock(...(args as [])),
+  restart: (...args: unknown[]) => restartMock(...(args as [])),
   isLaunchAgentLoaded: async () => launchAgentLoaded
 }))
 
+vi.mock('../stdiod/daemonVersion', async (importOriginal) => {
+  const original = await importOriginal<typeof import('../stdiod/daemonVersion')>()
+  return { ...original, readDaemonVersion: async (p: string) => binaryVersions[p] ?? null }
+})
+
 vi.mock('../stdiod/stdiodLog', () => ({ stdiodLog: () => {} }))
 
-import { computeRefreshReason, maybeRefreshStdiodInstall } from '../stdiod/installRefresh'
+import {
+  computeRefreshReason,
+  maybeRefreshStdiodInstall,
+  plistProgram
+} from '../stdiod/installRefresh'
 import { readInstallStamp, writeInstallStamp } from '../stdiod/installStamp'
 
 const PLIST_DIR = 'Library/LaunchAgents'
@@ -110,7 +123,9 @@ describe('maybeRefreshStdiodInstall', () => {
     homeDir = userDataDir
     appVersion = '1.0.0'
     launchAgentLoaded = true
+    binaryVersions = {}
     installMock.mockClear()
+    restartMock.mockClear()
     process.env.SG_STDIOD_REFRESH_TEST = '1'
     delete process.env.SEALGATE_DRY_RUN
     // The refresh is darwin-only (launchd); keep the suite green on Linux CI.
@@ -148,6 +163,69 @@ describe('maybeRefreshStdiodInstall', () => {
     writeInstallStamp()
     await maybeRefreshStdiodInstall()
     expect(installMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('leaves a LaunchAgent that runs a newer daemon from elsewhere', async () => {
+    const script = '/Users/me/.local/bin/sealgate-stdiod'
+    binaryVersions[script] = '1.1.0-beta.1'
+    writePlist(script)
+    await maybeRefreshStdiodInstall()
+    expect(installMock).not.toHaveBeenCalled()
+  })
+
+  it('takes over a LaunchAgent that runs an older or equal daemon', async () => {
+    const script = '/Users/me/.local/bin/sealgate-stdiod'
+    binaryVersions[script] = '1.0.0'
+    writePlist(script)
+    await maybeRefreshStdiodInstall()
+    expect(installMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('takes over a LaunchAgent whose program no longer runs', async () => {
+    writePlist('/Users/me/.local/bin/sealgate-stdiod')
+    await maybeRefreshStdiodInstall()
+    expect(installMock).toHaveBeenCalledTimes(1)
+  })
+
+  describe('on Linux', () => {
+    beforeEach(() => {
+      Object.defineProperty(process, 'platform', { value: 'linux' })
+    })
+
+    it('restarts the daemon once after an app update', async () => {
+      writeInstallStamp()
+      appVersion = '1.1.0'
+      await maybeRefreshStdiodInstall()
+      expect(restartMock).toHaveBeenCalledTimes(1)
+      expect(installMock).not.toHaveBeenCalled()
+    })
+
+    it('does not restart when the app version is unchanged', async () => {
+      writeInstallStamp()
+      await maybeRefreshStdiodInstall()
+      expect(restartMock).not.toHaveBeenCalled()
+    })
+
+    it('does nothing when the unit is not enabled', async () => {
+      launchAgentLoaded = false
+      appVersion = '1.1.0'
+      await maybeRefreshStdiodInstall()
+      expect(restartMock).not.toHaveBeenCalled()
+    })
+  })
+})
+
+describe('plistProgram', () => {
+  it('reads the first ProgramArguments string, unescaping XML', () => {
+    expect(
+      plistProgram(
+        '<key>Label</key><string>x</string><key>ProgramArguments</key>\n<array>\n  <string>/a&amp;b/sealgate-stdiod</string><string>run</string></array>'
+      )
+    ).toBe('/a&b/sealgate-stdiod')
+  })
+
+  it('is null without ProgramArguments', () => {
+    expect(plistProgram('<plist></plist>')).toBeNull()
   })
 })
 

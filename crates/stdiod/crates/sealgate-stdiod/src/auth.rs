@@ -230,7 +230,7 @@ impl AuthClient {
             }
             sleep(interval).await;
 
-            let response = self
+            let response = match self
                 .http
                 .post(self.url(path))
                 .json(&DeviceTokenRequest {
@@ -240,13 +240,36 @@ impl AuthClient {
                 })
                 .send()
                 .await
-                .map_err(|source| HttpError::Request {
-                    operation: format!("POST {path}"),
-                    source,
-                })?;
+            {
+                Ok(response) => response,
+                // A dropped connection while the person approves in the
+                // browser: try again at the next poll, until the code expires.
+                Err(source)
+                    if source.is_connect() || source.is_timeout() || source.is_request() =>
+                {
+                    tracing::warn!(error = %source, "device token poll failed; trying again");
+                    continue;
+                }
+                Err(source) => {
+                    return Err(HttpError::Request {
+                        operation: format!("POST {path}"),
+                        source,
+                    }
+                    .into())
+                }
+            };
 
             crate::update::observe_response(&response);
             let status = response.status();
+            if matches!(
+                status,
+                StatusCode::BAD_GATEWAY
+                    | StatusCode::SERVICE_UNAVAILABLE
+                    | StatusCode::GATEWAY_TIMEOUT
+            ) {
+                tracing::warn!(%status, "device token poll got a gateway error; trying again");
+                continue;
+            }
             if status == StatusCode::TOO_MANY_REQUESTS {
                 interval = retry_after(&response)
                     .unwrap_or(interval)

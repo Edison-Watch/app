@@ -106,11 +106,18 @@ if (-not $env:RUST_LIB_BACKTRACE) { $env:RUST_LIB_BACKTRACE = '0' }
 # Defaults (every one overridable by flag or environment variable)
 # ---------------------------------------------------------------------------
 # A SealGate deployment serving this script (GET <dashboard>/install.ps1) fills
-# these two in with its own address, so that copy installs for it with no
-# flags. The copy on GitHub keeps them unfilled and the defaults below apply.
+# these in with its own address and stdiod profile name, so that copy installs
+# for it with no flags. The copy on GitHub keeps them unfilled and the
+# defaults below apply.
 $script:BAKED_BACKEND = '__SEALGATE_BACKEND__'
 $script:BAKED_SCRIPT_URL = '__SEALGATE_SCRIPT_URL__'
+$script:BAKED_PROFILE = '__SEALGATE_PROFILE__'
 if ($script:BAKED_BACKEND.StartsWith('__')) { $script:BAKED_BACKEND = ''; $script:BAKED_SCRIPT_URL = '' }
+if ($script:BAKED_PROFILE.StartsWith('__')) { $script:BAKED_PROFILE = '' }
+# The stdiod profile this script signs in to: every backend has its own, so
+# installing for one backend never replaces the sign-in of another. Empty
+# until Resolve-Profile asks sealgate-stdiod for the backend's profile.
+$script:SG_PROFILE = if ($env:SG_PROFILE) { $env:SG_PROFILE } else { $script:BAKED_PROFILE }
 # Fetching the script from a deployment is an explicit choice, like SG_BACKEND.
 $script:SG_BACKEND_SET = [bool]$env:SG_BACKEND -or [bool]$script:BAKED_BACKEND
 $script:SG_BACKEND = if ($env:SG_BACKEND) { $env:SG_BACKEND } elseif ($script:BAKED_BACKEND) { $script:BAKED_BACKEND } else { 'https://dashboard.sealgate.ai' }
@@ -294,6 +301,7 @@ function Parse-Flags([string[]]$List) {
         $n = 1
         switch ($a) {
             '--sg-backend' { $script:SG_BACKEND = Get-FlagValue $List $i $a; $script:SG_BACKEND_SET = $true; $script:SG_BACKEND_FROM = '--sg-backend'; $n = 2 }
+            '--sg-profile' { $script:SG_PROFILE = Get-FlagValue $List $i $a; $n = 2 }
             '--demo' { $script:SG_BACKEND = 'https://demo-dashboard.sealgate.ai'; $script:SG_BACKEND_SET = $true; $script:SG_BACKEND_FROM = '--demo' }
             '--release' { $script:SG_BACKEND = 'https://dashboard.sealgate.ai'; $script:SG_BACKEND_SET = $true; $script:SG_BACKEND_FROM = '--release' }
             # A backend run from a checkout of the product repo listens on 3001;
@@ -769,7 +777,7 @@ function Get-StdiodOwner {
         # Same folder for this script and the Windows setup program; the
         # receipt says which one put the exe there last.
         $receipt = $null
-        try { $receipt = Get-Content -Raw (Join-Path (Split-Path -Parent (Get-StdiodConfigPath)) 'install-receipt.json') -ErrorAction Stop | ConvertFrom-Json } catch {}
+        try { $receipt = Get-Content -Raw (Join-Path (Get-StdiodRoot) 'install-receipt.json') -ErrorAction Stop | ConvertFrom-Json } catch {}
         if ($receipt -and ([string]$receipt.bin -ieq $exe)) {
             if ($receipt.source -eq 'windows-installer') { return 'installer' }
             if ($receipt.source -eq 'oneliner' -or $receipt.source -eq 'self-update') { return 'oneliner' }
@@ -788,7 +796,7 @@ function Get-StdiodUpdateHint([string]$Owner) {
     switch ($Owner) {
         'oneliner' { return "run: $($script:RERUN) update" }
         'desktop' { return 'update the SealGate desktop app (tray icon > Check for Updates); it ships the daemon at the same version' }
-        'installer' { return "run: $($script:RERUN) update (or a newer SealGate for Beeper setup program)" }
+        'installer' { return "run: $($script:RERUN) update (or a newer SealGate Beeper for ChatGPT or SealGate Gateway setup program)" }
         default { return "it is not managed by this script ($(Get-StdiodActiveExe)); update it the way it was installed" }
     }
 }
@@ -807,7 +815,7 @@ function Remove-StaleStdiodExes {
 function Write-InstallReceipt([string]$Tag) {
     if ($script:DRY_RUN) { return }
     try {
-        $dir = Split-Path -Parent (Get-StdiodConfigPath)
+        $dir = Get-StdiodRoot
         New-Item -ItemType Directory -Path $dir -Force | Out-Null
         $obj = [ordered]@{
             source       = 'oneliner'
@@ -1622,7 +1630,7 @@ function Invoke-PrimeOauthGrant {
 # ---------------------------------------------------------------------------
 function Test-ServerRegistered([string]$Name = $script:SERVER_NAME) {
     if (-not (Test-Command 'sealgate-stdiod')) { return $false }
-    $json = Invoke-Native 'sealgate-stdiod' @('server', 'list', '--json')
+    $json = Invoke-Native 'sealgate-stdiod' (@(Get-ProfileArgs) + @('server', 'list', '--json'))
     if ($script:LastRc -ne 0 -or -not $json) { return $false }
     try {
         $data = $json | ConvertFrom-Json
@@ -1651,13 +1659,59 @@ function Test-JsonHasName($Node, [string]$Name) {
 # ---------------------------------------------------------------------------
 # Step 2 + 3: authorize this device and supervise the daemon
 # ---------------------------------------------------------------------------
+# The config root: install records and the skill record, for every profile.
+function Get-StdiodRoot { return (Join-Path $script:HOME_DIR '.config\sealgate-stdiod') }
+
+# Set SG_PROFILE to the stdiod profile for SG_BACKEND: the one already signed
+# in to it, or the fixed name for the backend (dashboard.sealgate.ai ->
+# release, beeper.sealgate.ai -> beeper). stdiod owns that table. A daemon
+# from before profiles cannot answer, and the script then uses the single
+# sign-in in the config root as it always did.
+$script:PROFILE_OK = $false
+$script:SG_PROFILE_WANTED = $null
+function Resolve-Profile {
+    if ($script:PROFILE_OK) { return }
+    # The profile asked for (baked, --sg-profile, SG_PROFILE), kept apart from
+    # SG_PROFILE so a later call can still use it after a failed one.
+    if ($null -eq $script:SG_PROFILE_WANTED) { $script:SG_PROFILE_WANTED = [string]$script:SG_PROFILE }
+    if (-not (Test-Command 'sealgate-stdiod')) { return }
+    # Ask stdiod even when the profile is known: any of its commands first
+    # moves a sign-in an older version left in the config root into its
+    # profile, so the checks that read the files below find it there. A
+    # failure means a stdiod from before profiles: it has only the root
+    # sign-in, and it rejects --profile. Not cached, so the binary this script
+    # installs next is asked.
+    $name = Invoke-Native 'sealgate-stdiod' @('profiles', '--name-for', $script:SG_BACKEND)
+    if ($script:LastRc -eq 0 -and $name -match '^[a-z][a-z0-9-]*$') {
+        $script:PROFILE_OK = $true
+        $script:SG_PROFILE = if ($script:SG_PROFILE_WANTED) { $script:SG_PROFILE_WANTED } else { $name }
+    } else {
+        $script:SG_PROFILE = ''
+    }
+}
+
+# '--profile <name>' for this script's profile, or nothing. Goes before the
+# subcommand, where it cannot run into a subcommand's own arguments.
+function Get-ProfileArgs {
+    Resolve-Profile
+    if ($script:SG_PROFILE) { return @('--profile', $script:SG_PROFILE) }
+    return @()
+}
+
+# The folder of this script's sign-in: its profile, or the config root.
+function Get-StdiodDir {
+    Resolve-Profile
+    if ($script:SG_PROFILE) { return (Join-Path (Get-StdiodRoot) "profiles\$($script:SG_PROFILE)") }
+    return (Get-StdiodRoot)
+}
+
 function Get-StdiodConfigPath {
     if ($env:SEALGATE_STDIOD_CONFIG) { return $env:SEALGATE_STDIOD_CONFIG }
-    return (Join-Path $script:HOME_DIR '.config\sealgate-stdiod\config.toml')
+    return (Join-Path (Get-StdiodDir) 'config.toml')
 }
 function Get-StdiodStatePath {
     if ($env:SEALGATE_STDIOD_STATE) { return $env:SEALGATE_STDIOD_STATE }
-    return (Join-Path $script:HOME_DIR '.config\sealgate-stdiod\state.json')
+    return (Join-Path (Get-StdiodDir) 'state.json')
 }
 
 function Test-StdiodLoggedIn {
@@ -1675,7 +1729,7 @@ function Get-StdiodCredentialState {
     } elseif (-not (Test-Command 'sealgate-stdiod')) {
         $script:STDIOD_CRED_STATE = 'unknown'
     } else {
-        $out = Invoke-Native 'sealgate-stdiod' @('server', 'list', '--json')
+        $out = Invoke-Native 'sealgate-stdiod' (@(Get-ProfileArgs) + @('server', 'list', '--json'))
         if ($script:LastRc -eq 0) {
             $script:STDIOD_CRED_STATE = 'live'
         } elseif ($out -match '(?i)\b401\b|unauthorized|invalid[-_ ]?token|token (expired|revoked)') {
@@ -1698,7 +1752,18 @@ function Get-StdiodConfigValue([string]$Key) {
     return ''
 }
 
+# Before the profile is known (Resolve-Backend, at startup): the only profile
+# when there is exactly one, else a sign-in still in the config root.
 function Get-StdiodSavedBackend {
+    if (-not $script:SG_PROFILE -and -not $env:SEALGATE_STDIOD_CONFIG) {
+        $configs = @(Get-ChildItem -Path (Join-Path (Get-StdiodRoot) 'profiles\*\config.toml') -ErrorAction SilentlyContinue)
+        $f = if ($configs.Count -eq 1) { $configs[0].FullName } else { Join-Path (Get-StdiodRoot) 'config.toml' }
+        if (-not (Test-Path $f)) { return '' }
+        foreach ($line in (Get-Content -Path $f -ErrorAction SilentlyContinue)) {
+            if ($line -match '^\s*backend_url\s*=\s*"?([^"]*)"?') { return ($matches[1] -replace '/+$', '') }
+        }
+        return ''
+    }
     return ((Get-StdiodConfigValue 'backend_url') -replace '/+$', '')
 }
 
@@ -1740,7 +1805,7 @@ function Stop-BackendMismatch([string]$Saved) {
 
 function Ensure-StdiodAuth {
     Step 'SealGate device authorization (browser)'
-    $loginArgs = @('login', '--backend', $script:SG_BACKEND)
+    $loginArgs = @(Get-ProfileArgs) + @('login', '--backend', $script:SG_BACKEND)
     if ($script:NO_OPEN) { $loginArgs += '--no-open' }
     if ($script:NEW_DEVICE) { $loginArgs += '--new-device' }
     if ($script:DRY_RUN) { $null = Invoke-Live 'sealgate-stdiod' $loginArgs; return }
@@ -1808,7 +1873,13 @@ function Ensure-StdiodSupervised {
     # Drop the previous run's state file first: a stale 'needs_reauth' from
     # before this login would otherwise be read as a live verdict.
     if (-not $script:DRY_RUN) { Remove-Item (Get-StdiodStatePath) -Force -ErrorAction SilentlyContinue }
-    $rc = Invoke-Live 'sealgate-stdiod' @('install')
+    # Recorded as this script's install for its profile, so uninstalling it
+    # later leaves other SealGate installs (the desktop app, the setup
+    # program, the other backend's script) and their profiles running.
+    $installArgs = @('install')
+    $profileArgs = @(Get-ProfileArgs)
+    if ($profileArgs.Count) { $installArgs = $profileArgs + @('install', '--installer', "oneliner-$($script:SG_PROFILE)") }
+    $rc = Invoke-Live 'sealgate-stdiod' $installArgs
     if ($rc -ne 0) {
         Die 'sealgate-stdiod install could not register the Scheduled Task' "the daemon registers a per-user logon task via schtasks (no admin needed). Run this from a normal signed-in user session (not a service or a bare WinRM shell), then re-run: $($script:RERUN) install"
     }
@@ -1843,7 +1914,7 @@ function Get-StdiodUidSuffix {
 
 function Get-ServerAddArgs([string]$Name) {
     # --arg=VALUE form: clap rejects a hyphen-leading value in the space form.
-    $a = @('server', 'add', $Name, '--display-name', 'Beeper', '--command', 'npx', '--arg=-y', "--arg=$($script:MCP_PKG)")
+    $a = @(Get-ProfileArgs) + @('server', 'add', $Name, '--display-name', 'Beeper', '--command', 'npx', '--arg=-y', "--arg=$($script:MCP_PKG)")
     if ($script:MCP_ENDPOINT) { $a += "--arg=$($script:MCP_ENDPOINT)" }
     return $a
 }
@@ -2091,7 +2162,7 @@ function Show-DoctorStdiodVersion {
 # One doctor line on SealGate's agent skill, read from the daemon's record of
 # it (skills.json next to config.toml). Informational, never fails doctor.
 function Show-DoctorAgentSkill {
-    $f = Join-Path (Split-Path -Parent (Get-StdiodConfigPath)) 'skills.json'
+    $f = Join-Path (Get-StdiodRoot) 'skills.json'
     $body = if (Test-Path $f) { Get-Content -Path $f -Raw -ErrorAction SilentlyContinue } else { '' }
     if ($body -match '"skip": true') { Info 'SealGate agent skill: skipped (--no-skills)' }
     elseif ($body -match '"installed"') { Ok 'SealGate agent skill installed' }
@@ -2178,13 +2249,32 @@ function Invoke-CmdPreauth {
 }
 
 function Invoke-CmdUninstall {
-    if (-not (Confirm-Action "withdraw the '$($script:SERVER_NAME)' request/server and remove the stdiod Scheduled Task?")) { Die 'aborted' '' }
+    if (-not (Confirm-Action "withdraw the '$($script:SERVER_NAME)' request/server and uninstall this install (the stdiod Scheduled Task stays while another SealGate install uses it)?")) { Die 'aborted' '' }
     $stopFailed = $false
+    $serviceGone = $true
     if (Test-Command 'sealgate-stdiod') {
-        $null = Invoke-Live 'sealgate-stdiod' @('server', 'remove', $script:SERVER_NAME)
+        $profileArgs = @(Get-ProfileArgs)
+        $null = Invoke-Live 'sealgate-stdiod' ($profileArgs + @('server', 'remove', $script:SERVER_NAME))
+        if ($profileArgs.Count) {
+            # Only this script's part: its profile is turned off, and the
+            # service keeps running while another SealGate install (the
+            # desktop app, the setup program) remains. The exe stays: the
+            # setup program may share this folder.
+            if ((Invoke-Live 'sealgate-stdiod' ($profileArgs + @('uninstall', '--installer', "oneliner-$($script:SG_PROFILE)"))) -eq 0) {
+                # The skill belongs to the computer: remove it only once no
+                # service remains to add it back (status exit 4: not installed).
+                $null = Invoke-Native 'sealgate-stdiod' @('status')
+                if ($script:LastRc -eq 4 -or $script:DRY_RUN) {
+                    $null = Invoke-Live 'sealgate-stdiod' @('setup', 'remove-skills')
+                } else {
+                    $serviceGone = $false
+                }
+            } else {
+                $stopFailed = $true
+            }
         # Remove the skill only once the daemon is stopped, so it cannot add
         # it back. Best effort, and a no-op unless SealGate installed the skill.
-        if ((Invoke-Live 'sealgate-stdiod' @('uninstall')) -eq 0) {
+        } elseif ((Invoke-Live 'sealgate-stdiod' @('uninstall')) -eq 0) {
             $null = Invoke-Live 'sealgate-stdiod' @('setup', 'remove-skills')
         } else {
             $stopFailed = $true
@@ -2195,9 +2285,12 @@ function Invoke-CmdUninstall {
     }
     # Beeper's MCP proxy keeps SealGate's sign-in to Beeper here. Useless
     # without the daemon, and a stale one breaks the next install's approval.
-    # Removed even when the daemon did not stop, as before.
+    # Removed even when the daemon did not stop, as before. Kept while the
+    # service runs for another install: its Beeper server signs in with it.
     $auth = Join-Path $script:HOME_DIR '.beeper-mcp-auth'
-    if (Test-Path $auth) {
+    if (-not $serviceGone) {
+        Log "kept ${auth}: another SealGate install still runs the service"
+    } elseif (Test-Path $auth) {
         if ($script:DRY_RUN) { Info "would remove $auth" }
         else { Remove-Item -Path $auth -Recurse -Force -ErrorAction SilentlyContinue; Ok "removed $auth" }
     }
@@ -2240,6 +2333,8 @@ Commands:
 Common flags (also settable as UPPER_SNAKE env vars, which is how the plain
 one-liner takes options):
   --sg-backend URL     SealGate backend        (SG_BACKEND, default $($script:SG_BACKEND))
+  --sg-profile NAME    stdiod profile for this backend's sign-in (SG_PROFILE). By
+                       default the backend's own: release, beeper, demo, local.
   --demo               Shortcut for --sg-backend https://demo-dashboard.sealgate.ai (main deploy).
                        Also selects the DEMO daemon build (newest v*-beta.N).
   --release            Shortcut for --sg-backend https://dashboard.sealgate.ai (the default).

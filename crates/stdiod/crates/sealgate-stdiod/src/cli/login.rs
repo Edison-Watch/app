@@ -241,6 +241,10 @@ fn save_login(cfg: &PersistedConfig) -> Result<()> {
     // keep-awake choice made in the meantime.
     crate::power::save_keeping_power(cfg, &path)?;
     info!(path = %path.display(), "wrote config.toml");
+    // Signing in again turns on a profile an uninstaller turned off.
+    if let Some(profile) = paths::profile_name() {
+        crate::installs::enable(&profile)?;
+    }
     println!("Saved {}", path.display());
     if paths::profile_name().is_some() {
         println!("A running daemon picks up this profile automatically. To start the service, run `sealgate-stdiod install`.");

@@ -1,12 +1,12 @@
 //! Discovery and lifecycle of backend sessions in one daemon process.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use anyhow::Result;
 use tokio::sync::watch;
 use tokio::time::sleep;
-use tracing::{warn, Instrument};
+use tracing::{info, warn, Instrument};
 
 use crate::config::PersistedConfig;
 use crate::daemon_auth::RunArgs;
@@ -25,34 +25,54 @@ pub async fn run(args: RunArgs) -> Result<()> {
 
     let (shutdown, signal) = watch::channel(false);
     let mut sessions = tokio::task::JoinSet::new();
-    let mut active_profiles = HashSet::new();
+    // Each profile's own stop signal, so a profile that is removed while the
+    // daemon runs (an uninstaller's purge) disconnects.
+    let mut active: HashMap<String, watch::Sender<bool>> = HashMap::new();
     let mut poll = tokio::time::interval(PROFILE_POLL_INTERVAL);
     let stop = crate::process_shutdown::wait();
     tokio::pin!(stop);
+
+    // A sign-in given on the command line or in the environment
+    // (SEALGATE_BACKEND_URL, SEALGATE_API_KEY) has no profile: it runs from
+    // the config root, as it always did.
+    if args.backend.is_some() || args.api_key.is_some() {
+        sessions.spawn(run_profile(None, args.clone(), signal.clone()));
+    }
 
     let outcome = loop {
         tokio::select! {
             _ = &mut stop => break Ok(()),
             _ = poll.tick() => {
-                // The default may be waiting for its first login. A named
-                // profile joins the daemon only after its config is saved.
-                if active_profiles.insert(None) {
-                    sessions.spawn(run_profile(None, args.clone(), signal.clone()));
-                }
-                match paths::profile_names() {
+                // An older client can still sign in to the config root.
+                crate::profiles::migrate_root_logged();
+                match enabled_profiles() {
                     Ok(names) => {
-                        for name in names {
-                            let profile = Some(name);
-                            if active_profiles.insert(profile.clone()) {
-                                sessions.spawn(run_profile(profile, RunArgs::default(), signal.clone()));
+                        active.retain(|name, stop| {
+                            let keep = names.contains(name);
+                            if !keep {
+                                info!(profile = %name, "profile removed; disconnecting it");
+                                stop.send_replace(true);
                             }
+                            keep
+                        });
+                        for name in names {
+                            if active.contains_key(&name) {
+                                continue;
+                            }
+                            let (stop, profile_signal) = watch::channel(false);
+                            active.insert(name.clone(), stop);
+                            sessions.spawn(run_profile(
+                                Some(name),
+                                RunArgs::default(),
+                                either(signal.clone(), profile_signal),
+                            ));
                         }
                     }
                     Err(error) => warn!(%error, "could not discover backend profiles"),
                 }
             }
             Some(result) = sessions.join_next() => {
-                // A session exits normally only after shutdown is requested.
+                // A session exits normally only when it is told to stop.
                 // A panic is a daemon failure so the service manager can restart it.
                 if let Err(error) = result {
                     break Err(error.into());
@@ -71,10 +91,28 @@ pub async fn run(args: RunArgs) -> Result<()> {
     outcome
 }
 
+/// A signal that turns true when either input does: the daemon's shutdown or
+/// the profile's own stop.
+fn either(
+    mut first: watch::Receiver<bool>,
+    mut second: watch::Receiver<bool>,
+) -> watch::Receiver<bool> {
+    let (sender, receiver) = watch::channel(*first.borrow() || *second.borrow());
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = first.wait_for(|stop| *stop) => {}
+            _ = second.wait_for(|stop| *stop) => {}
+            _ = sender.closed() => return,
+        }
+        sender.send_replace(true);
+    });
+    receiver
+}
+
 async fn run_profile(profile: Option<String>, args: RunArgs, signal: watch::Receiver<bool>) {
     let span = tracing::info_span!(
         "backend_session",
-        profile = profile.as_deref().unwrap_or("default")
+        profile = profile.as_deref().unwrap_or("environment")
     );
     paths::with_profile(profile, async {
         loop {
@@ -96,20 +134,32 @@ pub(crate) async fn wait_for_shutdown(mut signal: watch::Receiver<bool>) {
     let _ = signal.wait_for(|shutdown| *shutdown).await;
 }
 
-/// A single installed daemon can start with any usable backend profile.
-pub fn ensure_daemon_installable() -> Result<()> {
-    let default = PersistedConfig::load().and_then(|config| config.ensure_installable());
-    if default.is_ok() {
-        return default;
-    }
+/// Profiles to connect: every one an uninstaller did not turn off.
+fn enabled_profiles() -> Result<HashSet<String>> {
+    let mut names = HashSet::new();
     for name in paths::profile_names()? {
-        let path = paths::profile_dir(&name)?.join("config.toml");
-        if PersistedConfig::load_from(&path)
-            .and_then(|config| config.ensure_installable())
-            .is_ok()
-        {
-            return Ok(());
+        if !crate::installs::is_disabled(&paths::profile_dir(&name)?) {
+            names.insert(name);
         }
     }
-    default
+    Ok(names)
+}
+
+/// The daemon can start once a profile has a usable sign-in.
+pub fn ensure_daemon_installable() -> Result<()> {
+    let mut names: Vec<_> = enabled_profiles()?.into_iter().collect();
+    names.sort();
+    let mut first_error = None;
+    for name in &names {
+        let path = paths::profile_dir(name)?.join("config.toml");
+        match PersistedConfig::load_from(&path).and_then(|config| config.ensure_installable()) {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                first_error.get_or_insert(error.context(format!("profile '{name}'")));
+            }
+        }
+    }
+    Err(first_error.unwrap_or_else(|| {
+        anyhow::anyhow!("not signed in: run `sealgate-stdiod login --backend <url>` first")
+    }))
 }

@@ -142,9 +142,10 @@ export default function StdiodEnableCard({
     setBusy(true)
     setError(null)
     try {
-      // purge=false keeps ~/.config/sealgate-stdiod/config.toml around so a
-      // future Enable doesn't have to re-ask for credentials.
-      const result = await window.api.stdiod.uninstall({ purge: false })
+      // purge=false keeps the profile's config.toml around so a future
+      // Enable doesn't have to re-ask for credentials. turnOff stops the
+      // connection even when a one-liner uses the same profile.
+      const result = await window.api.stdiod.uninstall({ purge: false, turnOff: true })
       if (!result.ok) {
         const code = result.errorCode ?? 'unknown'
         setError(

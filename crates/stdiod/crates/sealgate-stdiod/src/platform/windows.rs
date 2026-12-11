@@ -173,9 +173,18 @@ pub fn install() -> Result<()> {
     write_task_xml(&xml_path, &xml)?;
     info!(path = %xml_path.display(), "wrote scheduled task definition");
 
-    // Idempotent: drop any existing task (stops it too) before recreating, so
-    // re-running picks up a moved binary or a changed definition. Also drop a
-    // legacy task registered under the old un-SID'd base name (pre-migration).
+    // End the running instance first: deleting the task does not stop it, and
+    // another install's exe (for example the Beeper setup's) would keep
+    // serving every profile next to the new one. Best effort: the new task
+    // still replaces the old one.
+    if is_installed().unwrap_or(false) {
+        if let Err(error) = end_and_wait() {
+            warn!(%error, "could not stop the running daemon before replacing its task");
+        }
+    }
+    // Idempotent: drop any existing task before recreating, so re-running
+    // picks up a moved binary or a changed definition. Also drop a legacy task
+    // registered under the old un-SID'd base name (pre-migration).
     let _ = schtasks(&["/delete", "/tn", &task, "/f"]);
     if task != TASK_BASENAME {
         let _ = schtasks(&["/delete", "/tn", TASK_BASENAME, "/f"]);

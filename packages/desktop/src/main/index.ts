@@ -237,10 +237,10 @@ function stopAllServices(): void {
 async function handleLogoutAndRestart(): Promise<void> {
   console.log('[Logout] Signing out...')
   stopAllServices()
-  // Remove the stdiod LaunchAgent so the daemon doesn't keep running (and
-  // relaunching via launchd) under a signed-out app. purge=false keeps
-  // config.toml, mirroring how logout keeps accounts.json - the LaunchAgent
-  // is only ever re-added by an explicit toggle-on or reset.
+  // Turn off the app's stdiod profile so it doesn't keep connecting under a
+  // signed-out app (the service stops unless another SealGate install uses
+  // it). purge=false keeps the profile's config.toml, mirroring how logout
+  // keeps accounts.json - only an explicit toggle-on or reset turns it on.
   await uninstallStdiod({ purge: false }).catch(() => {})
   markSetupIncomplete()
   updateTrayMenu()
@@ -266,11 +266,11 @@ async function handleClearDataAndRestart(): Promise<void> {
   const userDataPath = app.getPath('userData')
   slog(`[clear-data] Clearing app data at: ${userDataPath}`)
   stopAllServices()
-  // A full wipe deletes accounts.json + storage, so tear the daemon down
-  // completely too: purge removes the LaunchAgent, config.toml, state.json,
-  // and logs. Otherwise launchd would keep the daemon alive (and restart it)
-  // with credentials the app no longer has. Best-effort - never block the
-  // wipe on it. Awaited so it finishes before app.exit().
+  // A full wipe deletes accounts.json + storage, so delete the app's stdiod
+  // profile too. Otherwise the daemon would keep connecting with credentials
+  // the app no longer has. Other installs' profiles (the Beeper setup's)
+  // stay, and so does the service while one of them uses it. Best-effort -
+  // never block the wipe on it. Awaited so it finishes before app.exit().
   await uninstallStdiod({ purge: true }).catch(() => {})
   slog('[clear-data] Tore down stdiod daemon')
   // Same for the detector daemon: purge removes the LaunchAgent plus all data
