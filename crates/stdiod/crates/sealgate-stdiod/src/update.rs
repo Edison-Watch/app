@@ -100,7 +100,8 @@ pub struct Receipt {
 }
 
 pub fn receipt_path() -> Option<PathBuf> {
-    paths::config_dir()
+    // The installation's record, not a profile's: always in the config root.
+    paths::root_config_dir()
         .ok()
         .map(|d| d.join("install-receipt.json"))
 }

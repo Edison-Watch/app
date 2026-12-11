@@ -6,16 +6,19 @@
 ; `sealgate-stdiod setup ...` command (crates/sealgate-stdiod/src/setup); this
 ; script only asks for them in order and shows what they report.
 ;
-; Built by build.ps1, which stages the files and passes the defines below. The
-; install folder is the one scripts/install-beeper.ps1 uses.
+; Built by build.ps1, which stages the files and passes the defines below.
+; Each backend's copy is its own product: its own Add/Remove entry, install
+; folder and stdiod install record (see Edition* below). An uninstaller always
+; removes its whole entry, so one entry for two backends would leave the one
+; the person keeps without an uninstaller.
 ;
 ; Updates: this setup installs only the daemon it carries (AppVersion), never
 ; one from the internet, and never over a NEWER daemon already installed - an
 ; older setup keeps the newer exe. It records itself as the daemon's source
-; (install-receipt.json, source "windows-installer"). The exe is a plain file
-; in the folder install-beeper.ps1 shares, so 'sealgate-stdiod update', the
-; script or a newer setup program can each update it; the receipt says who
-; did last.
+; (install-receipt.json, source "windows-installer"). The exe is a plain file,
+; so 'sealgate-stdiod update' or a newer setup program can each update it; the
+; receipt says who did last. Copies installed before the copies became
+; separate products share Programs\sealgate-stdiod with install-beeper.ps1.
 
 ; ExecAndCaptureOutput, which shows each step's output, arrived in 6.3.
 #if Ver < EncodeVer(6, 3, 0)
@@ -25,9 +28,51 @@
 #ifndef Backend
   #define Backend "https://beeper.sealgate.ai"
 #endif
+; The stdiod profile for this setup's sign-in. Empty: the one stdiod names
+; for the backend (beeper.sealgate.ai -> beeper), which is the usual case.
+#ifndef Profile
+  #define Profile ""
+#endif
 #ifndef AppVersion
   #define AppVersion "0.0.0"
 #endif
+
+; The product each backend's copy is. EditionAppId must never change for a
+; copy that shipped: Windows finds the installed copy to upgrade by it. The
+; Beeper edition (and a local or custom build) keeps the AppId every copy used
+; before the copies became separate products, so upgrades find their folder
+; (Inno reuses the previous folder, Programs\sealgate-stdiod for them).
+#if Pos("://dashboard.sealgate.ai", Backend) > 0
+  #define EditionAppId "{{2E5DC6BF-53D5-42D7-B754-4A2E6A196E63}"
+  #define EditionName "SealGate Gateway"
+  #define EditionShort "SealGate Gateway"
+  #define EditionDir "SealGate-Gateway"
+  #define EditionInstaller "gateway-setup"
+  #define EditionKey "{2E5DC6BF-53D5-42D7-B754-4A2E6A196E63}_is1"
+  ; Before the copies became separate products, this copy installed under the
+  ; Beeper edition's AppId: it takes that entry over (OldGatewayCopy).
+  ; A Beeper edition from then under that AppId stops this setup until the
+  ; Beeper setup updates it (OldBeeperCopy).
+  #define TakesOverOldEntry
+  #define EditionProfile "release"
+#elif Pos("://demo-beeper-backend.up.railway.app", Backend) > 0
+  #define EditionAppId "{{73EED543-7BFE-4FF7-9739-88F8F9F06E8A}"
+  #define EditionName "SealGate Beeper for ChatGPT (demo)"
+  #define EditionShort "SealGate ChatGPT (demo)"
+  #define EditionDir "SealGate-ChatGPT-Demo"
+  #define EditionInstaller "beeper-demo-setup"
+  #define EditionKey "{73EED543-7BFE-4FF7-9739-88F8F9F06E8A}_is1"
+#else
+  #define EditionAppId "{{6F1E9B7C-2D4A-4E7B-9C3F-5A8D1B2E4C60}"
+  #define EditionName "SealGate Beeper for ChatGPT"
+  #define EditionShort "SealGate ChatGPT"
+  #define EditionDir "SealGate-ChatGPT"
+  #define EditionInstaller "beeper-setup"
+  #define EditionKey "{6F1E9B7C-2D4A-4E7B-9C3F-5A8D1B2E4C60}_is1"
+#endif
+; The uninstall keys of every copy, to find the others (no trailing brace).
+#define AllEditionKeys "{6F1E9B7C-2D4A-4E7B-9C3F-5A8D1B2E4C60}_is1,{2E5DC6BF-53D5-42D7-B754-4A2E6A196E63}_is1,{73EED543-7BFE-4FF7-9739-88F8F9F06E8A}_is1"
+#define OldAppKey "{6F1E9B7C-2D4A-4E7B-9C3F-5A8D1B2E4C60}_is1"
 ; The numeric part of AppVersion (0.6.19 for 0.6.19-beta.3): Windows file
 ; versions take numbers only. build.ps1 passes it.
 #ifndef FileVersion
@@ -48,15 +93,15 @@
 #endif
 
 [Setup]
-AppId={{6F1E9B7C-2D4A-4E7B-9C3F-5A8D1B2E4C60}
-AppName=SealGate for Beeper
+AppId={#EditionAppId}
+AppName={#EditionName}
 AppVersion={#AppVersion}
 VersionInfoVersion={#FileVersion}
 VersionInfoTextVersion={#AppVersion}
 VersionInfoProductTextVersion={#AppVersion}
 AppPublisher=SealGate
 AppPublisherURL=https://sealgate.ai
-DefaultDirName={localappdata}\Programs\sealgate-stdiod
+DefaultDirName={localappdata}\Programs\{#EditionDir}
 DisableDirPage=yes
 DisableProgramGroupPage=yes
 DisableReadyPage=yes
@@ -68,7 +113,7 @@ WizardStyle=modern
 Compression=lzma2
 SolidCompression=yes
 ChangesEnvironment=yes
-UninstallDisplayName=SealGate for Beeper
+UninstallDisplayName={#EditionName}
 UninstallDisplayIcon={app}\sealgate-stdiod.exe
 #ifdef Sign
 SignTool=sealgate
@@ -81,7 +126,7 @@ WizardImageFile=assets\banner-164.bmp,assets\banner-192.bmp,assets\banner-246.bm
 WizardSmallImageFile=assets\header-55.bmp,assets\header-64.bmp,assets\header-83.bmp,assets\header-92.bmp,assets\header-110.bmp,assets\header-119.bmp,assets\header-138.bmp
 
 [Messages]
-WelcomeLabel1=Welcome to SealGate for Beeper
+WelcomeLabel1=Welcome to {#EditionName}
 WelcomeLabel2=This sets up SealGate on this computer and connects it to Beeper, so your AI assistant can read and send your messages safely.%n%nIt takes three short steps: sign in to SealGate, set up Beeper, and allow SealGate in Beeper.
 ; Inno adds this line under the welcome text; the buttons read Install and Exit.
 ClickNext=Click Install to continue, or Exit to close Setup.
@@ -117,6 +162,8 @@ const
   EXIT_OK = 0;
   EXIT_NOT_YET = 2;
   EXIT_STOPPED = 130;
+  { stdiod's record of this setup's install (install --installer). }
+  INSTALLER_ID = '{#EditionInstaller}';
   { The steps that wait for the person, and so run in the background. }
   STEP_NONE = 0;
   STEP_LOGIN = 1;
@@ -196,6 +243,9 @@ var
   AllowMissed: Boolean;
   { The uninstall window's choices, and the Beeper it found. }
   UninstallData, UninstallBeeper, HasBeeper: Boolean;
+  { This setup's stdiod profile, looked up once. }
+  ProfileCache: String;
+  ProfileLooked: Boolean;
   BeeperKey, BeeperCommand, BeeperExe: String;
   ClosingEarly: Boolean;
   { The tick lists: one row is an icon, a label, a detail on the right and
@@ -223,6 +273,13 @@ var
     whether it is newer than the one this setup carries, so it is kept. }
   InstalledDaemonAtStart: String;
   KeepInstalledDaemon: Boolean;
+  { The daemon was registered to start at logon before this setup stopped
+    it, and the files are now in place. }
+  ServiceWasRegistered, FilesInstalled: Boolean;
+  { This setup replaces an old entry of the same backend (OldGatewayCopy):
+    the folder that entry installed to. }
+  TakingOver: Boolean;
+  OldDir: String;
 
 function SetTimer(hWnd, nIDEvent, uElapse, lpTimerFunc: LongWord): LongWord;
   external 'SetTimer@user32.dll stdcall';
@@ -239,6 +296,114 @@ function EnableMenuItem(hMenu, uIDEnableItem, uEnable: LongWord): BOOL;
 function GetBackend(): String;
 begin
   Result := ExpandConstant('{param:backend|{#Backend}}');
+end;
+
+{ Another copy of this setup (another backend's) is installed: it uses Beeper
+  and Beeper's sign-in too, so this one's uninstaller leaves them. }
+function OtherCopyInstalled(): Boolean;
+var
+  Keys, Key: String;
+  Comma: Integer;
+begin
+  Result := False;
+  Keys := '{#AllEditionKeys}' + ',';
+  while Keys <> '' do
+  begin
+    Comma := Pos(',', Keys);
+    Key := Copy(Keys, 1, Comma - 1);
+    Delete(Keys, 1, Comma);
+    if (Key <> '{#EditionKey}') and RegKeyExists(HKCU, UNINSTALL_KEY + '\' + Key) then
+      Result := True;
+  end;
+end;
+
+{ stdiod's config folder: the sign-ins, one folder per backend. }
+function ConfigRoot(): String;
+begin
+  Result := ExpandConstant('{%USERPROFILE}\.config\sealgate-stdiod');
+end;
+
+{ Whether stdiod has an install record matching Pattern (in its installs
+  folder, e.g. 'oneliner-*.json') other than this setup's and the desktop
+  app's. }
+function OtherInstallRecord(Pattern: String): Boolean;
+var
+  Found: TFindRec;
+  Id: String;
+begin
+  Result := False;
+  if not FindFirst(ConfigRoot() + '\installs\' + Pattern, Found) then
+    exit;
+  try
+    repeat
+      Id := ChangeFileExt(Found.Name, '');
+      if (Id <> INSTALLER_ID) and (Id <> 'desktop') then
+        Result := True;
+    until Result or not FindNext(Found);
+  finally
+    FindClose(Found);
+  end;
+end;
+
+#ifdef TakesOverOldEntry
+{ An entry under the old shared AppId that really is this backend's copy:
+  installed before the copies became separate products. It signed in to this
+  backend only (in the root, or already moved to its profile by a newer
+  stdiod), and the Beeper edition never recorded itself there. }
+function OldGatewayCopy(): Boolean;
+var
+  Config: AnsiString;
+begin
+  Result := False;
+  if not RegKeyExists(HKCU, UNINSTALL_KEY + '\{#OldAppKey}') then
+    exit;
+  if FileExists(ConfigRoot() + '\installs\beeper-setup.json') or
+    DirExists(ConfigRoot() + '\profiles\beeper') then
+    exit;
+  if LoadStringFromFile(ConfigRoot() + '\config.toml', Config) and
+    (Pos(GetBackend(), String(Config)) > 0) then
+    Result := True
+  else
+    Result := DirExists(ConfigRoot() + '\profiles\{#EditionProfile}');
+end;
+#endif
+
+{ The stdiod profile of this setup's sign-in: /profile=NAME, the Profile
+  define, or the one stdiod names for the backend. '' when the exe cannot
+  tell (one from before profiles), and the commands then run without it. }
+function DaemonExe(): String; forward;
+function ProfileName(): String;
+var
+  ResultCode: Integer;
+  Captured: TExecOutput;
+begin
+  if not ProfileLooked then
+  begin
+    ProfileCache := ExpandConstant('{param:profile|{#Profile}}');
+    { stdout only: the daemon logs to stderr. }
+    if (ProfileCache = '') and FileExists(DaemonExe()) and
+      ExecAndCaptureOutput(DaemonExe(), 'profiles --name-for "' + GetBackend() + '"', '',
+        SW_HIDE, ewWaitUntilTerminated, ResultCode, Captured) and
+      (ResultCode = EXIT_OK) and (GetArrayLength(Captured.StdOut) > 0) then
+      ProfileCache := Trim(Captured.StdOut[GetArrayLength(Captured.StdOut) - 1]);
+    { A name is lowercase letters, digits and hyphens: anything else is not
+      one (an exe from before profiles printing its usage). }
+    if Pos(' ', ProfileCache) > 0 then
+      ProfileCache := '';
+    ProfileLooked := True;
+    Log('stdiod profile: ' + ProfileCache);
+  end;
+  Result := ProfileCache;
+end;
+
+{ '--profile "<name>" ' to put before a command that uses the sign-in. A
+  global flag goes before the subcommand. }
+function ProfileArg(): String;
+begin
+  if ProfileName() <> '' then
+    Result := '--profile "' + ProfileName() + '" '
+  else
+    Result := '';
 end;
 
 function NeedsAddPath(Dir: String): Boolean;
@@ -481,10 +646,39 @@ begin
   Log('Could not write the install receipt ' + Path);
 end;
 
+procedure RemoveFromPath(Dir: String); forward;
+
+{ The old entry's folder holds a PowerShell install's exe too: keep the exe,
+  remove only the old uninstaller. }
+procedure RemoveOldEntry();
+begin
+  RegDeleteKeyIncludingSubkeys(HKCU, UNINSTALL_KEY + '\{#OldAppKey}');
+  if OldDir = '' then
+    exit;
+  if OtherInstallRecord('oneliner-*.json') then
+  begin
+    DeleteFile(OldDir + '\unins000.exe');
+    DeleteFile(OldDir + '\unins000.dat');
+    Log('took over the old entry; kept ' + OldDir + ' for the PowerShell install');
+  end
+  else
+  begin
+    RemoveFromPath(OldDir);
+    DelTree(OldDir, True, True, True);
+    Log('took over the old entry and removed ' + OldDir);
+  end;
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
-  if (CurStep = ssPostInstall) and not KeepInstalledDaemon then
-    WriteInstallReceipt();
+  if CurStep = ssPostInstall then
+  begin
+    FilesInstalled := True;
+    if not KeepInstalledDaemon then
+      WriteInstallReceipt();
+    if TakingOver then
+      RemoveOldEntry();
+  end;
 end;
 
 { ---- Tick lists ---- }
@@ -960,7 +1154,7 @@ begin
   SetRow(RowLogin, RS_BUSY, 'checking...');
   WizardForm.Refresh;
   AlreadySignedIn :=
-    Stdiod('setup signed-in --json --backend "' + Backend + '"', Output) = EXIT_OK;
+    Stdiod(ProfileArg() + 'setup signed-in --json --backend "' + Backend + '"', Output) = EXIT_OK;
   SignedInEmail := '';
   if AlreadySignedIn then
     SignedInEmail := JsonString(Output, 'email');
@@ -971,11 +1165,17 @@ end;
 { Start SealGate at logon; the last part of signing in. }
 procedure FinishSignIn();
 var
-  Output: String;
+  Output, Params: String;
 begin
   SetRow(RowStart, RS_BUSY, '');
   WizardForm.Refresh;
-  if Stdiod('install', Output) <> EXIT_OK then
+  { Recorded as this setup's install for its profile, so its uninstaller
+    leaves other SealGate installs (the desktop app) running. }
+  if ProfileName() <> '' then
+    Params := ProfileArg() + 'install --installer ' + INSTALLER_ID
+  else
+    Params := 'install';
+  if Stdiod(Params, Output) <> EXIT_OK then
   begin
     SetRow(RowStart, RS_FAILED, '');
     Show(SignInPage, 'Could not start SealGate in the background.' + #13#10#13#10 + Output);
@@ -997,7 +1197,7 @@ begin
     FinishSignIn();
     exit;
   end;
-  Params := 'login --backend "' + Backend + '" --device-label "' +
+  Params := ProfileArg() + 'login --backend "' + Backend + '" --device-label "' +
     GetComputerNameString() + '"';
   { Another account: a new device record, so this PC is not left bound to
     the old account's. }
@@ -1138,7 +1338,7 @@ begin
     the dashboard's request list and waits for the approval. }
   if AllowDone and ServerPending then
   begin
-    StartStep(AllowPage, STEP_WAIT_APPROVED, 'setup wait-approved --open --timeout ' +
+    StartStep(AllowPage, STEP_WAIT_APPROVED, ProfileArg() + 'setup wait-approved --open --timeout ' +
       IntToStr(APPROVED_TIMEOUT), RowApproveServer);
     exit;
   end;
@@ -1155,7 +1355,7 @@ begin
   SetRow(RowApproveServer, RS_PENDING, '');
   SetRow(RowRegister, RS_BUSY, '');
   WizardForm.Refresh;
-  Code := Stdiod('setup register', Output);
+  Code := Stdiod(ProfileArg() + 'setup register', Output);
   if (Code <> EXIT_OK) and (Code <> EXIT_NOT_YET) then
   begin
     SetRow(RowRegister, RS_FAILED, '');
@@ -1166,7 +1366,7 @@ begin
   { Not yet: the backend queued it for an admin (the next page). }
   ServerPending := Code = EXIT_NOT_YET;
   SetRow(RowRegister, RS_DONE, '');
-  StartStep(AllowPage, STEP_APPROVE, 'setup approve --timeout ' + IntToStr(APPROVE_TIMEOUT),
+  StartStep(AllowPage, STEP_APPROVE, ProfileArg() + 'setup approve --timeout ' + IntToStr(APPROVE_TIMEOUT),
     RowAllow);
 end;
 
@@ -1478,7 +1678,7 @@ end;
 procedure CloseEarlyClick(Sender: TObject);
 begin
   if MsgBox('SealGate is installed, but Beeper is not connected yet. Close ' +
-      'setup anyway?' + #13#10#13#10 + 'You can run SealGate for Beeper Setup again ' +
+      'setup anyway?' + #13#10#13#10 + 'You can run {#EditionName} Setup again ' +
       'later to finish.', mbConfirmation, MB_YESNO) <> IDYES then
     exit;
   if StepKind <> STEP_NONE then
@@ -1522,7 +1722,7 @@ begin
   Result := True;
   if KeepAwakeApplied or not KeepAwakeBox.Checked then
     exit;
-  if Stdiod('keep-awake on', Output) = EXIT_OK then
+  if Stdiod(ProfileArg() + 'keep-awake on', Output) = EXIT_OK then
   begin
     KeepAwakeApplied := True;
     exit;
@@ -1624,7 +1824,7 @@ begin
     exit;
   Confirm := False;
   Cancel := MsgBox('SealGate is installed, but Beeper is not connected yet. Close ' +
-    'setup anyway?' + #13#10#13#10 + 'You can run SealGate for Beeper Setup again ' +
+    'setup anyway?' + #13#10#13#10 + 'You can run {#EditionName} Setup again ' +
     'later to finish.', mbConfirmation, MB_YESNO) = IDYES;
   if Cancel and (StepKind <> STEP_NONE) then
     SaveStringToFile(StepStop, 'stop', False);
@@ -1791,7 +1991,7 @@ var
 begin
   Form := CreateCustomForm(ScaleX(460), ScaleY(200), False, False);
   try
-    Form.Caption := 'Uninstall SealGate for Beeper';
+    Form.Caption := 'Uninstall {#EditionName}';
     Left := ScaleX(16);
     Width := Form.ClientWidth - 2 * Left;
 
@@ -1808,12 +2008,14 @@ begin
     DataBox.Top := Intro.Top + Intro.Height + ScaleY(12);
     DataBox.Width := Width;
     DataBox.Height := ScaleY(20);
-    DataBox.Caption := 'SealGate''s logs, settings and access to Beeper';
+    DataBox.Caption := '{#EditionShort} logs, settings and access to Beeper';
     DataBox.Checked := True;
     Top := DataBox.Top + DataBox.Height + ScaleY(8);
 
     BeeperBox := nil;
-    if HasBeeper then
+    { Another setup or an install script (for any backend) still connects
+      Beeper: leave it. The desktop app does not use Beeper. }
+    if HasBeeper and not OtherCopyInstalled() and not OtherInstallRecord('*.json') then
     begin
       BeeperBox := TNewCheckBox.Create(Form);
       BeeperBox.Parent := Form;
@@ -1860,10 +2062,22 @@ begin
   end;
 end;
 
-{ A silent uninstall removes SealGate's data and leaves Beeper. }
+{ /KEEPDATA on the uninstaller's command line: keep SealGate's data (the
+  sign-in, turned off) in a silent uninstall, which otherwise removes it. }
+function KeepDataSwitch(): Boolean;
+var
+  I: Integer;
+begin
+  Result := False;
+  for I := 1 to ParamCount do
+    if CompareText(ParamStr(I), '/KEEPDATA') = 0 then
+      Result := True;
+end;
+
+{ A silent uninstall removes SealGate's data (/KEEPDATA keeps it) and leaves Beeper. }
 function InitializeUninstall(): Boolean;
 begin
-  UninstallData := True;
+  UninstallData := not KeepDataSwitch();
   UninstallBeeper := False;
   HasBeeper := FindBeeper(BeeperKey, BeeperCommand, BeeperExe);
   Result := True;
@@ -1876,21 +2090,36 @@ end;
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   ResultCode: Integer;
+  Params: String;
+  ServiceGone, SkillsRemoved: Boolean;
 begin
   if CurUninstallStep = usUninstall then
   begin
+    ServiceGone := True;
     if FileExists(DaemonExe()) then
     begin
-      if not Exec(DaemonExe(), 'uninstall', '', SW_HIDE, ewWaitUntilTerminated, ResultCode)
+      { Only this setup's part: its profile goes (or is turned off when the
+        person keeps their data), and the logon task stays while another
+        SealGate install (the desktop app) remains. It moves to that
+        install's exe, since this one is deleted next (--removes-exe). }
+      Params := 'uninstall --installer ' + INSTALLER_ID + ' --removes-exe';
+      if ProfileName() <> '' then
+        Params := ProfileArg() + Params;
+      if UninstallData then
+        Params := Params + ' --purge';
+      if not Exec(DaemonExe(), Params, '', SW_HIDE, ewWaitUntilTerminated, ResultCode)
         or (ResultCode <> 0) then
-        Log('sealgate-stdiod uninstall failed: ' + IntToStr(ResultCode));
-      { Remove the agent skill once the daemon is stopped, so it cannot add
-        it back, and before the files go: it runs npx from the bundled Node.
-        Best effort, and a no-op unless SealGate installed the skill. Run
-        even if the stop failed: a running daemon adds the skill only when
-        it starts, so the removal still holds until that. }
-      if not Exec(DaemonExe(), 'setup remove-skills', '', SW_HIDE, ewWaitUntilTerminated, ResultCode)
-        or (ResultCode <> 0) then
+        Log('sealgate-stdiod ' + Params + ' failed: ' + IntToStr(ResultCode));
+      { The agent skill belongs to the computer: remove it only once no
+        service remains to add it back ('status' exits 4: not installed),
+        and before the files go: it runs npx from the bundled Node. Best
+        effort, and a no-op unless SealGate installed the skill. }
+      Exec(DaemonExe(), 'status', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+      ServiceGone := ResultCode = 4;
+      if ServiceGone then
+        SkillsRemoved := Exec(DaemonExe(), 'setup remove-skills', '', SW_HIDE,
+          ewWaitUntilTerminated, ResultCode) and (ResultCode = 0);
+      if ServiceGone and not SkillsRemoved then
       begin
         { The program goes next, so its record of the skill cannot help a
           later removal: name the command that removes it by hand. }
@@ -1900,14 +2129,13 @@ begin
             'To remove it yourself, run:' + #13#10#13#10 +
             'npx -y skills@1.10.1 remove sealgate-gateway -g -y', mbInformation, MB_OK);
       end;
-      { After the removal: --purge deletes the record of what it installed.
-        A second uninstall is harmless. }
-      if UninstallData then
-        Exec(DaemonExe(), 'uninstall --purge', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
     end;
-    if UninstallData then
+    if UninstallData and ServiceGone and not OtherCopyInstalled() then
     begin
-      { Beeper's MCP proxy keeps SealGate's sign-in to Beeper here. }
+      { Beeper's MCP proxy keeps SealGate's sign-in to Beeper here. Kept
+        while the service runs for another install (the desktop app, an
+        install script, another copy of this setup): their Beeper servers
+        sign in with it. }
       DelTree(ExpandConstant('{%USERPROFILE}\.beeper-mcp-auth'), True, True, True);
       RegDeleteValue(HKCU, SEALGATE_KEY, INSTALLED_BEEPER);
       RegDeleteKeyIfEmpty(HKCU, SEALGATE_KEY);
@@ -1921,10 +2149,26 @@ begin
 end;
 
 procedure DeinitializeSetup();
+var
+  ResultCode: Integer;
 begin
   { Closing the wizard mid-step must not leave the step running. }
   if StepKind <> STEP_NONE then
     SaveStringToFile(StepStop, 'stop', False);
+  { PrepareToInstall stopped a registered daemon to replace its files, and
+    the sign-in page registers it again. A silent upgrade skips that page and
+    a person can close setup before it: start the daemon again here, so an
+    upgrade never leaves it stopped. }
+  if FilesInstalled and ServiceWasRegistered and not SignInDone and FileExists(DaemonExe()) then
+  begin
+    if ProfileName() <> '' then
+      Exec(DaemonExe(), ProfileArg() + 'install --installer ' + INSTALLER_ID, '', SW_HIDE,
+        ewWaitUntilTerminated, ResultCode)
+    else
+      Exec(DaemonExe(), 'install', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    Log('restored the logon task after setup ended before sign-in: install exited ' +
+      IntToStr(ResultCode));
+  end;
 end;
 
 { The running daemon holds its exe open; stop it before the files are
@@ -1941,6 +2185,152 @@ begin
   if KeepInstalledDaemon then
     Log('keeping the installed sealgate-stdiod ' + InstalledDaemonAtStart +
       ': it is newer than the ' + '{#AppVersion}' + ' this setup carries');
+#ifdef TakesOverOldEntry
+  TakingOver := OldGatewayCopy();
+  if TakingOver then
+  begin
+    if RegQueryStringValue(HKCU, UNINSTALL_KEY + '\{#OldAppKey}', 'InstallLocation', OldDir) then
+      OldDir := RemoveBackslashUnlessRoot(OldDir);
+    Log('taking over the old entry in ' + OldDir);
+    if (OldDir <> '') and FileExists(OldDir + '\sealgate-stdiod.exe') then
+    begin
+      Exec(OldDir + '\sealgate-stdiod.exe', 'status', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+      ServiceWasRegistered := (ResultCode = 0) or (ResultCode = 3);
+      Exec(OldDir + '\sealgate-stdiod.exe', 'uninstall', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    end;
+  end;
+#endif
   if FileExists(DaemonExe()) then
+  begin
+    { 'status' exits 0 (running) or 3 (registered, not running) when the
+      logon task exists, 4 when it does not. }
+    Exec(DaemonExe(), 'status', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    ServiceWasRegistered := ServiceWasRegistered or (ResultCode = 0) or (ResultCode = 3);
     Exec(DaemonExe(), 'uninstall', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  end;
 end;
+
+{ This setup cannot run until another SealGate install is updated: say so,
+  and offer a button that opens that install's download page. }
+procedure AskToUpdateFirst(Product, Url: String);
+var
+  Form: TSetupForm;
+  Text: TNewStaticText;
+  UpdateButton, CloseButton: TNewButton;
+  Left, ErrorCode: Integer;
+begin
+  Form := CreateCustomForm(ScaleX(440), ScaleY(160), False, False);
+  try
+    Form.Caption := '{#EditionName} Setup';
+    Left := ScaleX(16);
+    Text := TNewStaticText.Create(Form);
+    Text.Parent := Form;
+    Text.Left := Left;
+    Text.Top := ScaleY(16);
+    Text.Width := Form.ClientWidth - 2 * Left;
+    Text.AutoSize := False;
+    Text.WordWrap := True;
+    Text.Height := ScaleY(80);
+    Text.Caption := 'An older version of ' + Product + ' is installed on this PC. ' +
+      'Update it first, then run {#EditionName} Setup again.' + #13#10#13#10 +
+      'Your connection stays as it is.';
+
+    CloseButton := TNewButton.Create(Form);
+    CloseButton.Parent := Form;
+    CloseButton.Caption := 'Close';
+    CloseButton.ModalResult := mrCancel;
+    CloseButton.Cancel := True;
+    CloseButton.Width := ScaleX(85);
+    CloseButton.Height := ScaleY(25);
+    CloseButton.Left := Form.ClientWidth - Left - CloseButton.Width;
+    CloseButton.Top := Text.Top + Text.Height + ScaleY(12);
+
+    UpdateButton := TNewButton.Create(Form);
+    UpdateButton.Parent := Form;
+    UpdateButton.Caption := 'Update ' + Product;
+    UpdateButton.ModalResult := mrOk;
+    UpdateButton.Default := True;
+    UpdateButton.Width := ScaleX(200);
+    UpdateButton.Height := CloseButton.Height;
+    UpdateButton.Left := CloseButton.Left - ScaleX(8) - UpdateButton.Width;
+    UpdateButton.Top := CloseButton.Top;
+
+    Form.ClientHeight := CloseButton.Top + CloseButton.Height + ScaleY(16);
+    Form.ActiveControl := UpdateButton;
+    if Form.ShowModal() = mrOk then
+      ShellExecAsOriginalUser('open', Url, '', '', SW_SHOWNORMAL, ewNoWait, ErrorCode);
+  finally
+    Form.Free();
+  end;
+end;
+
+#ifdef TakesOverOldEntry
+{ A Beeper edition installed before the copies became separate products: the
+  old shared AppId, not this backend's copy, and older than 0.6.27. Its
+  uninstaller is from that version: it removes the logon task that this
+  setup's stdiod shares, and with "remove all data" every profile, this
+  setup's sign-in included. The Beeper setup updates it to a safe one. }
+function OldBeeperCopy(): Boolean;
+var
+  Version: String;
+begin
+  Result := False;
+  if not RegKeyExists(HKCU, UNINSTALL_KEY + '\{#OldAppKey}') or OldGatewayCopy() then
+    exit;
+  if not RegQueryStringValue(HKCU, UNINSTALL_KEY + '\{#OldAppKey}', 'DisplayVersion', Version) then
+    Version := '';
+  Result := CompareVersions(Version, '0.6.27') < 0;
+end;
+
+function InitializeSetup(): Boolean;
+begin
+  Result := True;
+  if OldBeeperCopy() then
+  begin
+    Log('an older SealGate for Beeper is installed: update it first');
+    if not WizardSilent then
+      AskToUpdateFirst('SealGate for Beeper', 'https://beeper.sealgate.ai/get_sealgate_for_beeper');
+    Result := False;
+  end;
+end;
+#endif
+
+#if EditionInstaller == "beeper-setup"
+{ A release copy installed before the copies became separate products: it
+  sits under this setup's AppId, so running this setup would update that
+  entry into this one and leave the release sign-in with no install of its
+  own. SealGate Gateway Setup takes it over; this setup runs after that.
+  Older than 0.6.27, and signed in to dashboard.sealgate.ai only (in the
+  root, or already moved to its profile by a newer stdiod). }
+function OldGatewayCopy(): Boolean;
+var
+  Version: String;
+  Config: AnsiString;
+begin
+  Result := False;
+  if not RegQueryStringValue(HKCU, UNINSTALL_KEY + '\{#OldAppKey}', 'DisplayVersion', Version) then
+    exit;
+  if CompareVersions(Version, '0.6.27') >= 0 then
+    exit;
+  if FileExists(ConfigRoot() + '\installs\beeper-setup.json') or
+    DirExists(ConfigRoot() + '\profiles\beeper') then
+    exit;
+  if LoadStringFromFile(ConfigRoot() + '\config.toml', Config) and
+    (Pos('://dashboard.sealgate.ai', String(Config)) > 0) then
+    Result := True
+  else
+    Result := DirExists(ConfigRoot() + '\profiles\release');
+end;
+
+function InitializeSetup(): Boolean;
+begin
+  Result := True;
+  if OldGatewayCopy() then
+  begin
+    Log('an older SealGate copy for dashboard.sealgate.ai is installed: update it first');
+    if not WizardSilent then
+      AskToUpdateFirst('SealGate Gateway', 'https://sealgate.ai/connect');
+    Result := False;
+  end;
+end;
+#endif

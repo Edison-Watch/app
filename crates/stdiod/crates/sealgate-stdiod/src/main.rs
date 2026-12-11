@@ -20,12 +20,14 @@ mod daemon_backoff;
 mod daemon_profiles;
 mod env_store;
 mod http;
+mod installs;
 mod machine_id;
 mod paths;
 mod platform;
 mod power;
 mod proc;
 mod process_shutdown;
+mod profiles;
 mod secure_file;
 mod setup;
 mod state;
@@ -48,7 +50,8 @@ pub const DAEMON_VERSION: &str = env!("SEALGATE_DAEMON_VERSION");
 struct Cli {
     #[command(subcommand)]
     command: Command,
-    /// Select a named backend profile for login, logout, status, keep-awake or server.
+    /// The backend profile to act on. Optional when this computer has one
+    /// profile, and for login, which names the profile after `--backend`.
     #[arg(long, global = true, value_parser = paths::validate_profile)]
     profile: Option<String>,
     /// For the Windows setup program, which runs a step in the background and
@@ -98,6 +101,8 @@ enum Command {
     /// Register, list, or remove stdio_tunnel servers for this device.
     #[command(subcommand)]
     Server(cli::server::ServerCommand),
+    /// List the backend profiles this computer is signed in to.
+    Profiles(profiles::ProfilesArgs),
     /// The Beeper setup steps (install Beeper, Allow, register), one per
     /// command, for the Windows installer and the install scripts.
     #[command(subcommand)]
@@ -122,24 +127,7 @@ fn open_daemon_log() -> Option<std::fs::File> {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let cli = Cli::parse();
-    if let Some(profile) = &cli.profile {
-        match &cli.command {
-            Command::Login(_) => {}
-            Command::Logout(_)
-            | Command::Status(_)
-            | Command::KeepAwake(_)
-            | Command::Server(_) => {
-                let config = paths::profile_dir(profile)?.join("config.toml");
-                if !config.try_exists()? {
-                    anyhow::bail!("profile '{profile}' does not exist. Run `sealgate-stdiod login --profile {profile} --backend <url>`.");
-                }
-            }
-            _ => anyhow::bail!(
-                "--profile is available for login, logout, status, keep-awake and server"
-            ),
-        }
-    }
+    let mut cli = Cli::parse();
     if let Some(path) = &cli.output_file {
         if let Err(e) = setup::stepio::redirect_output(path) {
             eprintln!("could not write output to {}: {e}", path.display());
@@ -154,13 +142,17 @@ async fn main() -> anyhow::Result<()> {
 
     // Run by the Windows setup program (--output-file), the output is what
     // the wizard shows the person: the step's own messages, plus logs only
-    // when something goes wrong, without terminal colour codes.
+    // when something goes wrong, without terminal colour codes. Every command
+    // but the daemon prints the same: its own messages and warnings, since a
+    // person (or an install script) reads them in a terminal. The daemon's
+    // log keeps the detail. RUST_LOG overrides both.
     let for_setup_program = cli.output_file.is_some();
+    let is_daemon = matches!(cli.command, Command::Run(_));
     let make_filter = || {
-        let default = if for_setup_program {
-            "warn"
-        } else {
+        let default = if is_daemon {
             "info,sealgate_stdiod=debug"
+        } else {
+            "warn"
         };
         tracing_subscriber::EnvFilter::try_from_default_env()
             .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(default))
@@ -192,7 +184,119 @@ async fn main() -> anyhow::Result<()> {
             .init(),
     }
 
-    let result = paths::with_profile(cli.profile, async {
+    // A sign-in that a client from before profiles left in the config root
+    // moves into its profile before anything reads it.
+    profiles::migrate_root_logged();
+    let result = match select_profile(&cli) {
+        Ok(profile) => {
+            cli.profile = profile;
+            run_command(cli).await
+        }
+        Err(error) => Err(error),
+    };
+    // With an exit-code file, every way out records its code, errors included.
+    if setup::stepio::has_exit_code_file() {
+        match result {
+            Ok(()) => setup::stepio::exit(0),
+            Err(e) => {
+                eprintln!("Error: {e:?}");
+                setup::stepio::exit(1)
+            }
+        }
+    }
+    result
+}
+
+/// The profile a command acts on, or `None` for a command about the whole
+/// installation (install, update, logs, the daemon itself).
+fn select_profile(cli: &Cli) -> anyhow::Result<Option<String>> {
+    use setup::SetupCommand;
+    let exists = |name: &str| -> anyhow::Result<bool> {
+        Ok(paths::profile_dir(name)?.join("config.toml").try_exists()?)
+    };
+    let backend_profile = |backend: Option<&str>| -> anyhow::Result<Option<String>> {
+        backend.map(profiles::profile_for_backend).transpose()
+    };
+    match (&cli.command, &cli.profile) {
+        // Login may create the profile; signed-in reports a missing one.
+        (Command::Login(args), profile) => {
+            let profile = match (profile, backend_profile(args.backend.as_deref())?) {
+                (Some(profile), _) => profile.clone(),
+                (None, Some(profile)) => profile,
+                (None, None) => profiles::only_profile()?.ok_or_else(|| {
+                    anyhow::anyhow!("missing backend URL. Pass --backend on first login.")
+                })?,
+            };
+            // One profile per backend: a second one would connect the same
+            // device twice.
+            if let Some(backend) = &args.backend {
+                if let Some(other) = profiles::list()?.into_iter().find(|other| {
+                    other.name != profile && config::same_backend(other.backend.as_deref(), backend)
+                }) {
+                    anyhow::bail!(
+                        "profile '{}' is already signed in to {backend}. Use `--profile {}`.",
+                        other.name,
+                        other.name
+                    );
+                }
+            }
+            Ok(Some(profile))
+        }
+        (Command::Setup(SetupCommand::SignedIn(_)), Some(profile)) => Ok(Some(profile.clone())),
+        (Command::Setup(SetupCommand::SignedIn(args)), None) => {
+            match backend_profile(args.backend.as_deref())? {
+                Some(profile) => Ok(Some(profile)),
+                None => profiles::only_profile(),
+            }
+        }
+        // Uninstall checks its own flags: --profile goes with --purge or
+        // --installer.
+        (Command::Uninstall(_), profile) => Ok(profile.clone()),
+        (Command::Install(args), Some(profile)) if args.installer.is_some() => {
+            if !exists(profile)? {
+                anyhow::bail!("profile '{profile}' does not exist. Run `sealgate-stdiod login --profile {profile} --backend <url>` first.");
+            }
+            Ok(Some(profile.clone()))
+        }
+        (
+            Command::Logout(_)
+            | Command::Status(_)
+            | Command::KeepAwake(_)
+            | Command::Server(_)
+            | Command::Setup(
+                SetupCommand::Approve(_)
+                | SetupCommand::Register(_)
+                | SetupCommand::WaitApproved(_),
+            ),
+            Some(profile),
+        ) => {
+            if !exists(profile)? {
+                anyhow::bail!("profile '{profile}' does not exist. Run `sealgate-stdiod login --profile {profile} --backend <url>`.");
+            }
+            Ok(Some(profile.clone()))
+        }
+        // Status without a profile reports every profile.
+        (Command::Status(_), None) => Ok(None),
+        (
+            Command::Logout(_)
+            | Command::KeepAwake(_)
+            | Command::Server(_)
+            | Command::Setup(
+                SetupCommand::Approve(_)
+                | SetupCommand::Register(_)
+                | SetupCommand::WaitApproved(_),
+            ),
+            None,
+        ) => profiles::only_profile(),
+        (_, Some(_)) => anyhow::bail!(
+            "--profile is for login, logout, status, keep-awake, server, install --installer, uninstall and the setup steps that use the sign-in"
+        ),
+        (_, None) => Ok(None),
+    }
+}
+
+async fn run_command(cli: Cli) -> anyhow::Result<()> {
+    paths::with_profile(cli.profile, async {
         match cli.command {
             Command::Run(args) => daemon_profiles::run(args).await,
             Command::Login(args) => cli::login::run(args).await,
@@ -207,19 +311,9 @@ async fn main() -> anyhow::Result<()> {
             Command::Server(args) => {
                 cli::server::run(cli::server::ServerArgs { command: args }).await
             }
+            Command::Profiles(args) => profiles::run(args),
             Command::Setup(command) => setup::stepio::exit(setup::run(command).await),
         }
     })
-    .await;
-    // With an exit-code file, every way out records its code, errors included.
-    if setup::stepio::has_exit_code_file() {
-        match result {
-            Ok(()) => setup::stepio::exit(0),
-            Err(e) => {
-                eprintln!("Error: {e:?}");
-                setup::stepio::exit(1)
-            }
-        }
-    }
-    result
+    .await
 }

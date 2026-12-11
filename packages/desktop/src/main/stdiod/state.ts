@@ -6,19 +6,17 @@
 // death, using write-then-rename so a reader never observes a torn file.
 
 import { promises as fs } from 'node:fs'
-import os from 'node:os'
 import path from 'node:path'
 
+import { getDesktopProfile, getProfilesDir } from './profile'
 import type { StdiodLiveState } from './types'
 
-// Mirrors crate::paths::state_file - kept hardcoded rather than spawned
-// from `sealgate-stdiod` so polling stays subprocess-free.
-export function getStateFilePath(): string {
-  return path.join(os.homedir(), '.config', 'sealgate-stdiod', 'state.json')
-}
-
-export function getConfigFilePath(): string {
-  return path.join(os.homedir(), '.config', 'sealgate-stdiod', 'config.toml')
+// Mirrors crate::paths::state_file for the app's own profile - kept
+// hardcoded rather than spawned from `sealgate-stdiod` so polling stays
+// subprocess-free. Null when the app has no profile yet (not signed in).
+export async function getStateFilePath(): Promise<string | null> {
+  const profile = await getDesktopProfile()
+  return profile ? path.join(getProfilesDir(), profile, 'state.json') : null
 }
 
 export interface StateFileSnapshot {
@@ -27,7 +25,8 @@ export interface StateFileSnapshot {
 }
 
 export async function readStateFile(): Promise<StateFileSnapshot> {
-  const filePath = getStateFilePath()
+  const filePath = await getStateFilePath()
+  if (!filePath) return { state: null, ageMs: null }
   let stat
   try {
     stat = await fs.stat(filePath)
@@ -49,11 +48,7 @@ export async function readStateFile(): Promise<StateFileSnapshot> {
   }
 }
 
+// The app's profile exists only once its config.toml names the app's backend.
 export async function configFileExists(): Promise<boolean> {
-  try {
-    await fs.access(getConfigFilePath())
-    return true
-  } catch {
-    return false
-  }
+  return (await getDesktopProfile()) !== null
 }

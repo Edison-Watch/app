@@ -127,7 +127,10 @@ jobs:
         run: |
           $setup = (Resolve-Path installer/windows/dist/SealGate-Beeper-Setup.exe).Path
           Start-Process $setup -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/LOG=install.log' -Wait
-          $app = Join-Path $env:LOCALAPPDATA 'Programs\sealgate-stdiod'
+          # A fresh install goes to the edition's folder. Only an update from
+          # before the editions became separate products keeps
+          # Programs\sealgate-stdiod.
+          $app = Join-Path $env:LOCALAPPDATA 'Programs\SealGate-ChatGPT'
           $exe = Join-Path $app 'sealgate-stdiod.exe'
           if (-not (Test-Path $exe)) { Get-Content install.log -Tail 40; throw 'daemon not installed' }
           if (-not (Test-Path (Join-Path $app 'runtimes\node\npx.cmd'))) { throw 'Node not installed' }

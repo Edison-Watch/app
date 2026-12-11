@@ -141,7 +141,11 @@ export function registerIpcHandlers(deps: IpcHandlerDeps): void {
   // sealgate entry with the new URL. Skipped when the target env has no
   // stored API key yet - there is nothing to repoint agents to.
   const repointAgents = async (env: string, context: string): Promise<void> => {
-    if (!getCredentialsForEnv(env)?.apiKey || !getMcpBaseUrl()) return
+    if (!getCredentialsForEnv(env)?.apiKey) return
+    // The local tunnel follows the switch too, as on an account switch. It
+    // only acts when the daemon is installed.
+    await reprovisionStdiodForActiveAccount()
+    if (!getMcpBaseUrl()) return
     const outcome = await bootstrapDetectord().catch((err) => {
       console.error(`[${context}] MCP integrations update failed:`, err)
       return null
@@ -201,6 +205,12 @@ export function registerIpcHandlers(deps: IpcHandlerDeps): void {
   })
 
   ipcMain.on('setup:complete', (_event, data: Partial<SetupData>) => {
+    // A returning account skips onboarding and sends no app choice: keep the
+    // apps it connected last time.
+    if (data.userId && data.configuredApps === undefined) {
+      const saved = getSavedAccounts().find((account) => account.userId === data.userId)
+      if (saved?.configuredApps) data = { ...data, configuredApps: saved.configuredApps }
+    }
     markSetupComplete(data)
     console.log('[setup:complete] Setup data saved')
 

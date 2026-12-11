@@ -21,7 +21,12 @@ check() {
 # The same substitution the backend route performs.
 BAKED="$TMP/baked.sh"
 sed -e 's#__SEALGATE_BACKEND__#https://beeper.example#' \
-    -e 's#__SEALGATE_SCRIPT_URL__#https://beeper.example/install.sh#' "$SCRIPT" >"$BAKED"
+    -e 's#__SEALGATE_SCRIPT_URL__#https://beeper.example/install.sh#' \
+    -e 's#__SEALGATE_PROFILE__#beeper-example#' "$SCRIPT" >"$BAKED"
+# A copy from a backend that fills in the address but not the profile yet.
+BAKED_NO_PROFILE="$TMP/baked-no-profile.sh"
+sed -e 's#__SEALGATE_BACKEND__#https://beeper.example#' \
+    -e 's#__SEALGATE_SCRIPT_URL__#https://beeper.example/install.sh#' "$SCRIPT" >"$BAKED_NO_PROFILE"
 
 # A device already signed in to another deployment.
 SAVED="$TMP/config.toml"
@@ -59,6 +64,10 @@ check "--sg-backend still wins over it" \
   test "$(SEALGATE_STDIOD_CONFIG="$SAVED" mcp_url "$BAKED" --sg-backend https://flag.example)" = "https://flag.example/mcp"
 check "no placeholder is left in the served copy" \
   bash -c '! grep -q "__SEALGATE_" "$1"' _ "$BAKED"
+check "a served copy without the profile filled in still installs for its backend" \
+  test "$(mcp_url "$BAKED_NO_PROFILE")" = "https://beeper.example/mcp"
+check "the served profile name is the one the script uses" \
+  bash -c 'grep -q "^BAKED_PROFILE='"'"'beeper-example'"'"'" "$1"' _ "$BAKED"
 
 echo "== the mismatch message names what chose the backend"
 fn="$(awk '/^backend_mismatch\(\) \{/,/^}/' "$SCRIPT")"

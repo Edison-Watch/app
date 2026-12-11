@@ -103,7 +103,7 @@ Check 'a copy served by a deployment defaults to that deployment' {
     $dir = New-TestDir
     try {
         $baked = Join-Path $dir 'install-beeper.ps1'
-        $src = (Get-Content -Raw $Script).Replace('__SEALGATE_BACKEND__', 'https://beeper.example').Replace('__SEALGATE_SCRIPT_URL__', 'https://beeper.example/install.ps1')
+        $src = (Get-Content -Raw $Script).Replace('__SEALGATE_BACKEND__', 'https://beeper.example').Replace('__SEALGATE_SCRIPT_URL__', 'https://beeper.example/install.ps1').Replace('__SEALGATE_PROFILE__', 'beeper-example')
         [System.IO.File]::WriteAllText($baked, $src)
         $out = & $shell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $baked --help 2>&1 | ForEach-Object { "$_" }
     } finally {

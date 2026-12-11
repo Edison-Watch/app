@@ -263,7 +263,7 @@ const api = {
     install: (): Promise<StdiodResult> => ipcRenderer.invoke('stdiod:install'),
     login: (input: StdiodLoginInput): Promise<StdiodResult> =>
       ipcRenderer.invoke('stdiod:login', input),
-    uninstall: (opts?: { purge?: boolean }): Promise<StdiodResult> =>
+    uninstall: (opts?: { purge?: boolean; turnOff?: boolean }): Promise<StdiodResult> =>
       ipcRenderer.invoke('stdiod:uninstall', opts),
     reset: (input: StdiodLoginInput): Promise<StdiodResult> =>
       ipcRenderer.invoke('stdiod:reset', input),

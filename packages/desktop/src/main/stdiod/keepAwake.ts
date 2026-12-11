@@ -4,6 +4,7 @@
 // daemon reads again within about 5 s. See PROTOCOL.md section 10.
 
 import { describeSpawnError, dryRun, ensureBinary, runStdiod } from './controller'
+import { desktopProfileArgs } from './profile'
 import { stdiodLog } from './stdiodLog'
 import type { KeepAwakeLocal, KeepAwakeReport, StdiodResult } from './types'
 
@@ -39,7 +40,7 @@ export async function setKeepAwake(choice: KeepAwakeLocal): Promise<StdiodResult
   if (missing) return { ...missing, value: undefined }
   stdiodLog(`keep-awake: set ${choice}`)
   try {
-    const result = await runStdiod(['keep-awake', choice, '--json'])
+    const result = await runStdiod(['keep-awake', choice, '--json', ...(await desktopProfileArgs())])
     if (result.code !== 0) {
       stdiodLog(`keep-awake: exit=${result.code} stderr=${result.stderr.trim()}`)
       return {

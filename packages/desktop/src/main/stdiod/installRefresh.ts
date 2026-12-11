@@ -11,7 +11,13 @@
 // re-run `sealgate-stdiod install`, whose bootout+bootstrap restarts the
 // daemon onto the freshly shipped binary. The plist path comparison also
 // heals manual app moves and stale App Translocation paths, not just
-// version bumps.
+// version bumps. A plist that runs another, newer sealgate-stdiod (the
+// install script's copy, say) is left alone: re-installing would replace it
+// with the older daemon this app bundles.
+//
+// Linux has the same skew: the app stages the new binary over the one the
+// systemd unit runs, but nothing restarts the running process. There the
+// unit path never changes, so a version change alone triggers `restart`.
 
 import { promises as fs } from 'node:fs'
 import os from 'node:os'
@@ -21,7 +27,8 @@ import { app } from 'electron'
 
 import { getStdiodBinaryPath, stdiodBinaryExists } from '../runtime/stdiodBinary'
 
-import { install, isLaunchAgentLoaded } from './controller'
+import { install, isLaunchAgentLoaded, restart } from './controller'
+import { compareDaemonVersions, readDaemonVersion } from './daemonVersion'
 import { readInstallStamp, type StdiodInstallStamp } from './installStamp'
 import { stdiodLog } from './stdiodLog'
 
@@ -52,6 +59,30 @@ export function computeRefreshReason(input: {
   return null
 }
 
+/** The program a launchd plist runs: the first string of ProgramArguments. */
+export function plistProgram(plistBody: string): string | null {
+  const match = /<key>ProgramArguments<\/key>\s*<array>\s*<string>([^<]*)<\/string>/.exec(plistBody)
+  if (!match) return null
+  return match[1]!
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&amp;/g, '&')
+}
+
+/**
+ * Whether the plist runs another binary that reports a newer version than
+ * this app's daemon. A binary that is missing or does not run is not newer.
+ */
+async function runsNewerDaemon(plistBody: string | null): Promise<string | null> {
+  const program = plistBody ? plistProgram(plistBody) : null
+  if (!program || program === getStdiodBinaryPath()) return null
+  const version = await readDaemonVersion(program)
+  if (!version || compareDaemonVersions(version, app.getVersion()) <= 0) return null
+  return `${program} ${version}`
+}
+
 async function readPlistBody(): Promise<string | null> {
   try {
     return await fs.readFile(path.join(os.homedir(), PLIST_RELATIVE_PATH), 'utf-8')
@@ -66,7 +97,7 @@ async function readPlistBody(): Promise<string | null> {
  * Call once on startup.
  */
 export async function maybeRefreshStdiodInstall(): Promise<void> {
-  if (process.platform !== 'darwin') return
+  if (process.platform !== 'darwin' && process.platform !== 'linux') return
   if (process.env.SEALGATE_DRY_RUN === '1') return
   // In dev the binary lives in the cargo target dir and never moves; only
   // packaged builds can hit update-induced skew. SG_STDIOD_REFRESH_TEST
@@ -74,14 +105,26 @@ export async function maybeRefreshStdiodInstall(): Promise<void> {
   if (!app.isPackaged && !process.env.SG_STDIOD_REFRESH_TEST) return
   if (!stdiodBinaryExists()) return
   if (!(await isLaunchAgentLoaded())) return
+  if (process.platform === 'linux') {
+    await maybeRestartLinuxDaemon()
+    return
+  }
 
+  const plistBody = await readPlistBody()
   const reason = computeRefreshReason({
     stamp: readInstallStamp(),
     appVersion: app.getVersion(),
     binaryPath: getStdiodBinaryPath(),
-    plistBody: await readPlistBody()
+    plistBody
   })
   if (!reason) return
+  const newer = await runsNewerDaemon(plistBody)
+  if (newer) {
+    stdiodLog(
+      `install refresh: the LaunchAgent runs ${newer}, newer than this app's ${app.getVersion()}; leaving it`
+    )
+    return
+  }
 
   stdiodLog(`install refresh: ${reason}; re-running install to restart the daemon`)
   const result = await install()
@@ -90,6 +133,24 @@ export async function maybeRefreshStdiodInstall(): Promise<void> {
   } else {
     stdiodLog(
       `install refresh failed: ${result.errorCode ?? 'unknown'} ${result.errorMessage ?? ''}`.trim()
+    )
+  }
+}
+
+/**
+ * After an app update on Linux the staged binary is new but the systemd unit
+ * still runs the old process. Restart it once per app version.
+ */
+async function maybeRestartLinuxDaemon(): Promise<void> {
+  const stamp = readInstallStamp()
+  if (stamp?.appVersion === app.getVersion()) return
+  stdiodLog(
+    `install refresh: app is ${app.getVersion()}, daemon last started by ${stamp?.appVersion ?? 'an unknown version'}; restarting it`
+  )
+  const result = await restart()
+  if (!result.ok) {
+    stdiodLog(
+      `install refresh: restart failed: ${result.errorCode ?? 'unknown'} ${result.errorMessage ?? ''}`.trim()
     )
   }
 }

@@ -72,8 +72,29 @@ export default function App(): React.ReactNode {
     return () => window.removeEventListener("contextmenu", onContextMenu);
   }, []);
 
-  const handleWelcomeNext = () => {
-    if (auth.signedIn) goToStep(1);
+  const handleWelcomeNext = async () => {
+    if (!auth.signedIn) return;
+    // An account that finished onboarding on this computer before goes
+    // straight to the main screen: sign-out resets the setup but keeps the
+    // account in the saved list, with the apps it connected.
+    try {
+      const saved = await window.api.accounts.list();
+      if (auth.userId && saved.some((account) => account.userId === auth.userId)) {
+        window.api.setup.reachedFinal();
+        window.api.setup.complete({
+          userEmail: auth.email,
+          userId: auth.userId,
+          apiKey: auth.apiKey,
+          mcpBaseUrl: auth.mcpBaseUrl,
+          apiBaseUrl: auth.apiBaseUrl,
+        });
+        setSetupDone(true);
+        return;
+      }
+    } catch (err) {
+      console.error("[App] Failed to read saved accounts:", err);
+    }
+    goToStep(1);
   };
 
   const handleAppsNext = (apps: string[], servers: DiscoveredServer[], removedServers: RemovalTarget[], dupeSelections: DuplicateSelections, skip: string[]) => {

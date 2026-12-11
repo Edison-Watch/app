@@ -209,7 +209,7 @@ interface SealGateAPI {
     status: () => Promise<StdiodStatus>
     install: () => Promise<StdiodResult>
     login: (input: StdiodLoginInput) => Promise<StdiodResult>
-    uninstall: (opts?: { purge?: boolean }) => Promise<StdiodResult>
+    uninstall: (opts?: { purge?: boolean; turnOff?: boolean }) => Promise<StdiodResult>
     reset: (input: StdiodLoginInput) => Promise<StdiodResult>
     getLogPath: () => Promise<string | null>
     setKeepAwake: (choice: KeepAwakeLocal) => Promise<StdiodResult<KeepAwakeReport>>
