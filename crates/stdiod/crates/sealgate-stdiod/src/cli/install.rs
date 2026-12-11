@@ -106,10 +106,10 @@ pub fn uninstall(args: UninstallArgs) -> Result<()> {
     if profile.is_some() && (args.all || args.keep_profiles) {
         anyhow::bail!("--profile cannot go with --all or --keep-profiles");
     }
-    let names = paths::profile_names().unwrap_or_else(|error| {
-        tracing::warn!(%error, "could not discover backend profiles");
-        Vec::new()
-    });
+    // Stop when the profiles cannot be listed: an empty list would make a
+    // purge take every other backend's sign-in for the last one and delete
+    // them all.
+    let names = paths::profile_names().context("listing the backend profiles")?;
     if args.purge && profile.is_none() && !args.all && !args.keep_profiles && !names.is_empty() {
         anyhow::bail!(
             "choose what to delete: `--profile <name>` for one backend ({}), or `--all` for everything",
