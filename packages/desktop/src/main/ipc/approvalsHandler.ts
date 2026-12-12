@@ -29,7 +29,7 @@ let desktopLoginRegistered = false
 const RECONNECT_DELAY_MS = 1000
 // Backend auto-denies a pending approval after SEALGATE_APPROVAL_TIMEOUT_S (default
 // 30s); a later click would act on an already-denied request, so expire locally to
-// match. Keep in sync with APPROVAL_TIMEOUT_MS in dialogs/approvalDialogView.ts.
+// match when a legacy notification omits its timeout.
 const APPROVAL_EXPIRY_MS = 30_000
 let expiryTimer: ReturnType<typeof setInterval> | null = null
 
@@ -39,6 +39,14 @@ let expiryTimer: ReturnType<typeof setInterval> | null = null
 const APPROVAL_WINDOW_WIDTH = 500
 const APPROVAL_WINDOW_MIN_HEIGHT = 180
 const APPROVAL_WINDOW_MAX_HEIGHT = 680
+const readyApprovalWindows = new WeakSet<BrowserWindow>()
+
+function sendApprovalAdded(window: BrowserWindow, approval: PendingApproval): void {
+  window.webContents.send('approval:added', {
+    ...approval,
+    agentIconSvg: renderAgentIconSvg(approval.agentName)
+  })
+}
 
 // SSE connection status - exposed for tray menu
 let sseConnected = false
@@ -81,6 +89,7 @@ export interface RiskInfo {
 
 export interface PendingApproval {
   id: string
+  reviewId?: string
   sessionId: string
   kind: 'tool' | 'resource' | 'prompt'
   name: string
@@ -89,6 +98,7 @@ export interface PendingApproval {
   /** Pretty-printed tool-call arguments, shown in an expandable details block. */
   argumentsPreview?: string
   timestamp: number
+  expiresAt: number
   agentName?: string
 }
 
@@ -101,6 +111,8 @@ export interface TrifectaEventData {
   arguments_preview?: string
   user_id?: string
   agent_name?: string
+  approval_review_id?: string
+  approval_timeout_s?: number
 }
 
 // References to windows managed by the caller (index.ts) - populated via initApprovalsHandler.
@@ -259,17 +271,23 @@ function handleTrifectaEvent(data: TrifectaEventData): void {
   const mainWindow = _getMainWindow()
   const approvalWindow = _getApprovalWindow()
   const { session_id, kind, name, reason, risk, arguments_preview, agent_name } = data
-  const approvalId = `${session_id}::${kind}::${name}::${Date.now()}`
+  const reviewId = data.approval_review_id
+  const timestamp = Date.now()
+  const timeoutMs = (data.approval_timeout_s ?? APPROVAL_EXPIRY_MS / 1000) * 1000
+  const approvalId = reviewId ? `review:${reviewId}` : `${session_id}::${kind}::${name}::${timestamp}`
+  if (pendingApprovals.has(approvalId)) return
 
   const pending: PendingApproval = {
     id: approvalId,
+    reviewId,
     sessionId: session_id,
     kind,
     name,
     reason,
     risk,
     argumentsPreview: arguments_preview,
-    timestamp: Date.now(),
+    timestamp,
+    expiresAt: timestamp + timeoutMs,
     agentName: agent_name
   }
   pendingApprovals.set(approvalId, pending)
@@ -277,19 +295,8 @@ function handleTrifectaEvent(data: TrifectaEventData): void {
   startExpirySweep()
 
   // Notify approval window if open
-  if (isAlive(approvalWindow)) {
-    approvalWindow.webContents.send('approval:added', {
-      id: approvalId,
-      sessionId: session_id,
-      kind,
-      name,
-      reason,
-      risk,
-      argumentsPreview: arguments_preview,
-      timestamp: pending.timestamp,
-      agentName: agent_name,
-      agentIconSvg: renderAgentIconSvg(agent_name)
-    })
+  if (isAlive(approvalWindow) && readyApprovalWindows.has(approvalWindow)) {
+    sendApprovalAdded(approvalWindow, pending)
   }
 
   // Show native notification
@@ -357,10 +364,14 @@ function handleRemoteApprovalDismiss(data: {
   session_id: string
   kind: string
   name: string
+  approval_review_id?: string
 }): void {
   const { session_id, kind, name } = data
   for (const [id, approval] of pendingApprovals) {
-    if (approval.sessionId === session_id && approval.kind === kind && approval.name === name) {
+    if (
+      approval.reviewId === data.approval_review_id &&
+      approval.sessionId === session_id && approval.kind === kind && approval.name === name
+    ) {
       pendingApprovals.delete(id)
       _onPendingChanged?.()
       const approvalWindow = _getApprovalWindow()
@@ -383,7 +394,7 @@ function sweepExpiredApprovals(): void {
   const now = Date.now()
   const expired: string[] = []
   for (const [id, approval] of pendingApprovals) {
-    if (now - approval.timestamp >= APPROVAL_EXPIRY_MS) {
+    if (now >= approval.expiresAt) {
       expired.push(id)
     }
   }
@@ -424,6 +435,23 @@ function stopExpirySweep(): void {
 
 const inFlightApprovals = new Set<string>()
 
+async function postApproval(pending: PendingApproval, command: 'approve' | 'deny', apiKey: string) {
+  const approvalUrl = getApprovalUrl(pending.reviewId)
+  if (!approvalUrl) throw new Error('Cannot construct approval URL')
+  return fetch(approvalUrl, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${apiKey}`
+    },
+    body: JSON.stringify(
+      pending.reviewId
+        ? { command }
+        : { session_id: pending.sessionId, kind: pending.kind, name: pending.name, command }
+    )
+  })
+}
+
 export async function handleApproval(
   approvalId: string,
   command: 'approve' | 'deny'
@@ -445,31 +473,13 @@ export async function handleApproval(
     return
   }
 
-  const approvalUrl = getApprovalUrl()
-  if (!approvalUrl) {
-    console.warn('[approval] Cannot construct approval URL')
-    return
-  }
-
   inFlightApprovals.add(approvalId)
   console.log(
     `[approval] Sending ${command} for ${pending.kind}:${pending.name} (session=${pending.sessionId.substring(0, 8)}...)`
   )
 
   try {
-    const response = await fetch(approvalUrl, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${apiKey}`
-      },
-      body: JSON.stringify({
-        session_id: pending.sessionId,
-        kind: pending.kind,
-        name: pending.name,
-        command
-      })
-    })
+    const response = await postApproval(pending, command, apiKey)
 
     if (!response.ok) {
       const errorText = await response.text()
@@ -566,10 +576,18 @@ export function showPendingApprovalsDialog(): void {
 
   const html = buildApprovalDialogHtml(approvals)
 
-  newApprovalWindow.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`)
   // Measure the real content height before first paint so the window opens at
   // the right size instead of flashing the provisional one.
   newApprovalWindow.webContents.once('did-finish-load', async () => {
+    // The renderer now listens for updates. Reconcile changes during its load.
+    const initialIds = new Set(approvals.map(({ id }) => id))
+    for (const id of initialIds) {
+      if (!pendingApprovals.has(id)) newApprovalWindow.webContents.send('approval:removed', id)
+    }
+    for (const approval of pendingApprovals.values()) {
+      if (!initialIds.has(approval.id)) sendApprovalAdded(newApprovalWindow, approval)
+    }
+    readyApprovalWindows.add(newApprovalWindow)
     try {
       const h = await newApprovalWindow.webContents.executeJavaScript(
         'document.documentElement.scrollHeight'
@@ -594,19 +612,9 @@ export function showPendingApprovalsDialog(): void {
     // Send deny requests directly - we already cleared the map so
     // handleApproval would early-return.
     const apiKey = getCredentialsForEnv()?.apiKey
-    const approvalUrl = getApprovalUrl()
-    if (!apiKey || !approvalUrl) return
+    if (!apiKey) return
     for (const pending of remaining) {
-      fetch(approvalUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
-        body: JSON.stringify({
-          session_id: pending.sessionId,
-          kind: pending.kind,
-          name: pending.name,
-          command: 'deny'
-        })
-      })
+      postApproval(pending, 'deny', apiKey)
         .then((res) => {
           if (!res.ok)
             console.error(`[approval] Close-deny for ${pending.name} returned ${res.status}`)
@@ -614,4 +622,5 @@ export function showPendingApprovalsDialog(): void {
         .catch((err) => console.error(`[approval] Failed to deny ${pending.name} on close:`, err))
     }
   })
+  newApprovalWindow.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`)
 }
