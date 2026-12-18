@@ -42,6 +42,8 @@ jobs:
       # workflow (stdiod-installer-windows.yml).
       - name: Installer script checks (install-beeper.sh)
         run: bash scripts/test-install-beeper.sh
+      - name: Installer script checks (install-messages.sh)
+        run: bash scripts/test-install-messages.sh
       - name: AI writing check
         run: scripts/check_ai_writing.sh
       - name: Format

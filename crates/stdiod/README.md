@@ -87,6 +87,27 @@ Releases from now on also carry `sealgate-stdiod update`, which does the same wi
 
 A wizard alternative to the PowerShell one-liner: installs the daemon and Node, then walks through approving the PC, Beeper and Allow. See [`installer/windows/`](./installer/windows/README.md).
 
+### One-liner (Messages connector)
+
+`install-messages.sh` / `install-messages.ps1` wire [message-mcp](https://github.com/Edison-Watch/message-mcp) into the gateway: an MCP server, run on the user's own computer, that reads and replies to WhatsApp, Telegram, Google Messages, Messenger, Instagram, LinkedIn, X DMs and LINE. They download the same prebuilt `sealgate-stdiod` as the Beeper installer plus the newest message-mcp release binary (both sha256-verified against the release's checksums), authorize the device, supervise the daemon and submit the `messages` server. No Beeper, Node or Rust is needed. Accounts are linked afterwards from the agent ("link my WhatsApp"), which answers with a QR code or a sign-in page.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Edison-Watch/app/main/crates/stdiod/scripts/install-messages.sh | bash
+```
+
+```powershell
+irm https://raw.githubusercontent.com/Edison-Watch/app/main/crates/stdiod/scripts/install-messages.ps1 | iex
+```
+
+Commands: `install` (the default), `update`, `doctor`, `status`, `tags`, `mcp-url`, `uninstall`. Flags are the Beeper installer's generic ones (`--demo`, `--sg-profile`, `--no-open`, `--relogin`, `--no-skills`, `--dry-run`, `--stdiod-tag`, ...), plus `--mcp-tag vX.Y.Z` (`MESSAGE_MCP_TAG`) to pin a message-mcp release, and `uninstall --purge`.
+
+- **Binary.** message-mcp goes to one fixed path, `${XDG_DATA_HOME:-~/.local/share}/sealgate/message-mcp/message-mcp` (`%LOCALAPPDATA%\Programs\sealgate-stdiod\message-mcp\message-mcp.exe` on Windows), with a `VERSION` file beside it, and `~/.local/bin/message-mcp` links to it. The server is registered as the bare command `message-mcp` with no args, the launch the marketplace entry names, so a dashboard can auto-approve it; the daemon's PATH holds `~/.local/bin`. When `~/.local/bin/message-mcp` is a file the script did not put there, it is left alone and the server is registered by the absolute path, which an admin approves by hand. `doctor` and `status` say which `message-mcp` the daemon's PATH finds and warn when another copy (a Homebrew one, say) comes first. `update` replaces the binary (download, verify, rename) and restarts the daemon without touching the registration. On a re-run, a 409 for `messages` that is this device's own pending request (from an earlier run, perhaps with an older command) is withdrawn and submitted again. Updates never move to an older release; `update --check` exits 10 when the daemon or message-mcp has a newer release.
+- **Shared daemon.** The daemon may also run the Beeper connector or other servers. The script records its own install (`install --installer messages-<profile>`), and `uninstall` withdraws only the `messages` server and removes the binary, and the `~/.local/bin` link when it points at that binary. It removes the supervisor unit only through `uninstall --installer messages-<profile>`, which keeps the service while another SealGate install remains, and it leaves the daemon running when the device still has servers no install record accounts for.
+- **Data.** message-mcp keeps linked accounts and messages in its own folder (`~/Library/Application Support/message-mcp`, `~/.config/message-mcp` on Linux, `%AppData%\message-mcp` on Windows). Only `uninstall --purge` deletes it, after a confirmation (`--yes` non-interactively).
+- **Agent skill.** It installs through npx. The scripts do not install Node for it: without npx the step is skipped, and `sealgate-stdiod setup install-skills` adds it later.
+
+A deployment serves both scripts aimed at itself through the same `BAKED_BACKEND` / `BAKED_SCRIPT_URL` / `BAKED_PROFILE` substitution as the Beeper ones. `scripts/test-install-messages.sh` checks the shell script offline against a stub daemon and a local fake release.
+
 ### From source
 
 Requires a [Rust toolchain](https://rustup.rs/) (the pinned channel is in [`rust-toolchain.toml`](./rust-toolchain.toml)). Build and install the `sealgate-stdiod` binary straight from a checkout:

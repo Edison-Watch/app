@@ -250,9 +250,17 @@ mod win {
     use std::ffi::{OsStr, OsString};
     use std::path::{Path, PathBuf};
 
+    /// The folders under `runtimes` searched for child programs.
+    pub const RUNTIME_SUBDIRS: [&str; 3] = ["node", "uv", "message-mcp"];
+
     /// Bundled runtimes live next to the daemon exe (`resources/bin/sealgate-stdiod.exe`
     /// -> `resources/runtimes/{node,uv}`). Also accept `<exe_dir>/runtimes/*` for
     /// standalone testing. Returns the dirs that actually exist.
+    ///
+    /// `message-mcp` is where `install-messages.ps1` puts message-mcp.exe, so the
+    /// bare `message-mcp` command the Messages (Local) catalog entry pins resolves
+    /// without a PATH change: a Scheduled Task may keep the environment from
+    /// before one until the user signs in again.
     pub fn bundled_runtime_dirs() -> Vec<PathBuf> {
         let mut dirs = Vec::new();
         if let Ok(exe) = std::env::current_exe() {
@@ -267,7 +275,7 @@ mod win {
                 }
             }
             for base in bases {
-                for sub in ["node", "uv"] {
+                for sub in RUNTIME_SUBDIRS {
                     let d = base.join(sub);
                     if d.is_dir() {
                         dirs.push(d);
