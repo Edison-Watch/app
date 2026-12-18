@@ -1,5 +1,8 @@
 name: stdiod Messages installer (Windows)
 
+permissions:
+  contents: read
+
 # Runs crates/stdiod/scripts/install-messages.ps1 on a real Windows runner under
 # both Windows PowerShell 5.1 (what every Windows 10/11 ships) and PowerShell 7.
 # The checks live in test-install-messages-windows.ps1: static analysis, the

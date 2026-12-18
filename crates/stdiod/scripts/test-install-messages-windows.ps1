@@ -4,7 +4,7 @@
   CI checks for install-messages.ps1 on a real Windows runner.
 
 .DESCRIPTION
-  Run by .github/workflows/stdiod-installer-windows.yml under BOTH Windows
+  Run by .github/workflows/stdiod-installer-messages-windows.yml under BOTH Windows
   PowerShell 5.1 and PowerShell 7, since the installer promises to work on
   the 5.1 that every Windows box ships. Nothing here needs a SealGate account,
   a browser or a real message-mcp release: the device login is a human step,
@@ -479,7 +479,7 @@ try {
     }
     Check 'served over HTTP (not file://), the download works the same' {
         $py = @('python3', 'python') | Where-Object { Get-Command $_ -ErrorAction SilentlyContinue } | Select-Object -First 1
-        if (-not $py) { Write-Host '       skipped: no python on this machine for a local HTTP server'; return }
+        if (-not $py) { throw 'no python on this machine for a local HTTP server' }
         $l = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0); $l.Start(); $port = $l.LocalEndpoint.Port; $l.Stop()
         $srv = Start-Process -FilePath (Get-Command $py).Source -ArgumentList @('-m', 'http.server', "$port", '--bind', '127.0.0.1', '--directory', $rel) -PassThru -RedirectStandardOutput (Join-Path $mcpHome 'http.out') -RedirectStandardError (Join-Path $mcpHome 'http.err')
         try {
@@ -703,7 +703,7 @@ Check 'update never downgrades either one' {
     Assert ($r.Rc -eq 0) "rc=$($r.Rc) out=$($r.Out)"
     $j = ($r.Out -split "`n" | Where-Object { $_ -like '{*' } | Select-Object -First 1) | ConvertFrom-Json
     Assert (-not $j.update_available -and -not $j.stdiod.update_available -and -not $j.message_mcp.update_available) $r.Out
-    Assert ($r.Out -match 'message-mcp 0\.0\.2 is newer than the newest release \(0\.0\.0\); left as is') $r.Out
+    Assert ($r.Out -match 'message-mcp 0\.0\.1 is newer than the newest release \(0\.0\.0\); left as is') $r.Out
 }
 Check 'update moves message-mcp to the newer release (no task yet: nothing to restart)' {
     $r = Run @('update', '--mcp-tag', 'v0.0.2')
@@ -740,6 +740,13 @@ Check 'status shows the installed message-mcp and where the bare command resolve
     $r = Run @('status')
     Assert ($r.Out -match 'message-mcp 0\.0\.2 at ') $r.Out
     Assert ($r.Out -match [regex]::Escape("'message-mcp' resolves to $(Join-Path $mcpDir 'message-mcp.exe')")) $r.Out
+}
+Check 'the daemon search list is flat: PATH folders, then runtimes' {
+    $script:MCP_HOST_EXE = Join-Path $installDir 'sealgate-stdiod.exe'
+    $dirs = Get-DaemonSearchDirs
+    Assert ($dirs.Count -gt 1) "only $($dirs.Count) entry: [$($dirs -join '|')]"
+    Assert (-not ($dirs | Where-Object { $_ -match ' [A-Za-z]:\\' })) "a nested list was joined into one entry: [$($dirs -join '|')]"
+    Assert ($dirs[-1] -ieq $mcpDir) "the runtimes folder is not last: [$($dirs -join '|')]"
 }
 Check 'the daemon resolves the bare command to the runtimes folder' {
     $script:MCP_HOST_EXE = Join-Path $installDir 'sealgate-stdiod.exe'
@@ -787,6 +794,9 @@ Write-Host '== 6. past the human edge: stub credential, supervisor, full install
 # here. A stub credential lets 'sealgate-stdiod install' register the
 # Scheduled Task, and a full 'install' run goes through every step past login
 # against a backend that answers nothing.
+# Not sandboxed: it writes the real sealgate-stdiod config, registers the real
+# Scheduled Task and purges %APPDATA%\message-mcp. A CI runner only.
+if (-not $env:CI) { throw 'section 6 overwrites the real sealgate-stdiod config and purges %APPDATA%\message-mcp; run it on a CI runner only (set CI=1 to force)' }
 $cfgRoot = Join-Path $env:USERPROFILE '.config\sealgate-stdiod'
 $cfgFile = Join-Path $cfgRoot 'config.toml'
 $sid = ((Invoke-Native 'whoami' @('/user', '/fo', 'csv', '/nh')) -split ',')[-1].Trim().Trim('"')

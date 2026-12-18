@@ -578,7 +578,12 @@ function Find-McpOnPath([string[]]$Dirs) {
 # PATH its task starts with (machine, then user), then its runtimes folders
 # appended (augmented_path in proc.rs: PATH wins).
 function Get-DaemonSearchDirs {
-    return , (@(Get-DaemonPathDirs) + @(Get-RuntimeDirsFor $script:MCP_HOST_EXE))
+    # Both return their list as one object (`, $dirs`): assign them before
+    # joining, since @(...) around the call would nest each list whole, and
+    # [string[]] then turns a nested list into one space-joined "folder".
+    $path = Get-DaemonPathDirs
+    $runtimes = Get-RuntimeDirsFor $script:MCP_HOST_EXE
+    return , [string[]](@($path) + @($runtimes))
 }
 
 # One line on what 'message-mcp' runs for the daemon. $false when it is not

@@ -299,11 +299,11 @@ if command -v python3 >/dev/null 2>&1; then
     out="$(MESSAGE_MCP_DOWNLOAD_BASE="http://127.0.0.1:$port" in_home "$H3" update --stdiod-tag v0.6.23 --mcp-tag v0.3.1)"; rc=$?
     check "and refuses a mismatch over HTTP" bash -c '[ "$1" -ne 0 ] && grep -q "checksum mismatch" <<<"$2"' _ "$rc" "$out"
   else
-    echo "  skip the loopback server did not start"
+    check "the loopback HTTP server starts" false
   fi
   kill "$HTTP_PID" 2>/dev/null; wait "$HTTP_PID" 2>/dev/null; HTTP_PID=""
 else
-  echo "  skip python3 not found"
+  check "python3 is available for the loopback HTTP checks" false
 fi
 
 echo "== install with stubs: download, supervise, submit (409 -> suffixed name)"
