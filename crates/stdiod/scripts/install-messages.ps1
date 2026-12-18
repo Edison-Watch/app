@@ -1471,28 +1471,40 @@ function Get-StdiodStateField([string]$Key) {
     } catch { return '' }
 }
 
-# Wait for the daemon to register with the backend. Submitting a server before
-# that answers with a 409 that looks exactly like a name conflict.
-# True when state.json was written by a daemon that is still running. A daemon
-# being stopped writes its state on the way out, "connected" included, after
-# this script has deleted the file, so a restart could leave the OLD
-# connection's verdict for the wait below to accept: the backend then saw the
-# host offline and kept an auto-approvable request pending. A daemon that was
-# not restarted is still running, so its state stands. No pid (an older
-# daemon) is taken as live.
-function Test-StdiodStateLive {
-    $raw = Get-StdiodStateField 'pid'
-    $statePid = 0
-    if (-not [int]::TryParse($raw, [ref]$statePid) -or $statePid -le 0) { return $true }
-    return [bool](Get-Process -Id $statePid -ErrorAction SilentlyContinue)
+# The process name for a pid, or '' when nothing runs under it.
+function Get-ProcessNameById([int]$Id) {
+    $p = Get-Process -Id $Id -ErrorAction SilentlyContinue
+    if ($p) { return [string]$p.ProcessName }
+    return ''
 }
 
+# connection_state, read together with the pid from ONE read of state.json,
+# and only when that pid is a running sealgate-stdiod. A daemon being stopped
+# writes its state on the way out, "connected" included, after this script has
+# deleted the file, so a restart could leave the OLD connection's verdict for
+# the wait below to accept: the backend then saw the host offline and kept an
+# auto-approvable request pending. A daemon that was not restarted is still
+# running, so its state stands; a state with no pid (an older daemon) is taken
+# as before. The name check guards against Windows reusing the pid.
+function Get-StdiodLiveConnectionState {
+    $f = Get-StdiodStatePath
+    if (-not (Test-Path $f)) { return '' }
+    try {
+        $st = (Get-Content -Path $f -Raw -ErrorAction Stop) | ConvertFrom-Json
+    } catch { return '' }
+    $statePid = 0
+    if ([int]::TryParse([string]$st.pid, [ref]$statePid) -and $statePid -gt 0) {
+        if ((Get-ProcessNameById $statePid) -ine 'sealgate-stdiod') { return '' }
+    }
+    return [string]$st.connection_state
+}
+
+# Wait for the daemon to register with the backend. Submitting a server before
+# that answers with a 409 that looks exactly like a name conflict.
 function Wait-StdiodConnected([int]$Seconds) {
     $deadline = (Get-Date).AddSeconds($Seconds)
     while ((Get-Date) -lt $deadline) {
-        $st = ''
-        if (Test-StdiodStateLive) { $st = Get-StdiodStateField 'connection_state' }
-        switch ($st) {
+        switch (Get-StdiodLiveConnectionState) {
             'connected' { return $true }
             'needs_reauth' { Warn "the daemon's credential was rejected (run: $($script:RERUN) install --relogin)"; return $false }
             'needs_upgrade' { Warn 'the daemon is too old for this backend; update it'; return $false }

@@ -115,10 +115,13 @@ case "$1" in
   profiles)  echo release;;
   status)    exit "${STUB_STATUS:-4}";;
   install)   mkdir -p "$prof"
-             # STUB_PID: the pid the state names, as a real daemon writes it.
+             # STUB_PID: the daemon's pid, written as the daemon writes it
+             # (pretty, two-space indent), after a servers[] entry whose own
+             # pid is STUB_CHILD_PID.
              if [ -n "${STUB_CONNECT:-}" ]; then
                if [ -n "${STUB_PID:-}" ]; then
-                 printf '{"connection_state":"connected","pid":%s}\n' "$STUB_PID" >"$prof/state.json"
+                 printf '{\n  "connection_state": "connected",\n  "servers": [\n    {\n      "name": "messages",\n      "pid": %s\n    }\n  ],\n  "pid": %s\n}\n' \
+                   "${STUB_CHILD_PID:-1}" "$STUB_PID" >"$prof/state.json"
                else
                  printf '{"connection_state":"connected"}\n' >"$prof/state.json"
                fi
@@ -395,16 +398,24 @@ echo "== state left by a daemon that has since stopped"
 H8="$(new_home stale)"
 printf 'backend_url = "https://sg.example"\nclient_access_token = "x"\n' >"$H8/.config/sealgate-stdiod/profiles/release/config.toml"
 sh -c 'exit 0' & dead=$!; wait "$dead"
-: >"$LOG"
-out="$(STUB_LOG="$LOG" STUB_CONNECT=1 STUB_PID="$dead" MESSAGE_MCP_DOWNLOAD_BASE="$BASE_URL" \
-  in_home "$H8" install --sg-backend https://sg.example --stdiod-tag v0.6.23 --mcp-tag v0.3.0)"; rc=$?
-check "a 'connected' written by a stopped daemon is not believed" \
-  bash -c '[ "$1" -eq 0 ] && grep -q "not registering the '"'"'messages'"'"' server" <<<"$2" && ! grep -q "server add" "$3"' _ "$rc" "$out" "$LOG"
-: >"$LOG"
-out="$(STUB_LOG="$LOG" STUB_CONNECT=1 STUB_PID="$$" MESSAGE_MCP_DOWNLOAD_BASE="$BASE_URL" \
-  in_home "$H8" install --sg-backend https://sg.example --stdiod-tag v0.6.23 --mcp-tag v0.3.0)"; rc=$?
-check "one written by a running daemon is" \
-  bash -c '[ "$1" -eq 0 ] && grep -q "daemon connected" <<<"$2" && grep -q "server add messages" "$3"' _ "$rc" "$out" "$LOG"
+# A stand-in daemon: a running process whose name is sealgate-stdiod. A link,
+# not a copy: macOS kills a copied system binary on launch.
+mkdir -p "$TMP/fakedaemon" && ln -sf "$(command -v sleep)" "$TMP/fakedaemon/sealgate-stdiod"
+"$TMP/fakedaemon/sealgate-stdiod" 120 & live=$!
+try_state() {
+  : >"$LOG"
+  out="$(STUB_LOG="$LOG" STUB_CONNECT=1 STUB_PID="$1" STUB_CHILD_PID="$2" MESSAGE_MCP_DOWNLOAD_BASE="$BASE_URL" \
+    in_home "$H8" install --sg-backend https://sg.example --stdiod-tag v0.6.23 --mcp-tag v0.3.0)"; rc=$?
+}
+believed() { [ "$rc" -eq 0 ] && grep -q "daemon connected" <<<"$out" && grep -q "server add messages" "$LOG"; }
+refused() { [ "$rc" -eq 0 ] && grep -q "not registering the 'messages' server" <<<"$out" && ! grep -q "server add" "$LOG"; }
+try_state "$dead" "$live"
+check "a 'connected' from a stopped daemon is not believed, even with a live server pid listed first" refused
+try_state "$$" 1
+check "nor one whose pid now belongs to another program" refused
+try_state "$live" "$dead"
+check "one from a running sealgate-stdiod is" believed
+kill "$live" 2>/dev/null; wait "$live" 2>/dev/null
 
 echo "== the ~/.local/bin link"
 H6="$(new_home link)"
