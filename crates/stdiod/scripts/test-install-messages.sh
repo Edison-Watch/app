@@ -398,10 +398,13 @@ echo "== state left by a daemon that has since stopped"
 H8="$(new_home stale)"
 printf 'backend_url = "https://sg.example"\nclient_access_token = "x"\n' >"$H8/.config/sealgate-stdiod/profiles/release/config.toml"
 sh -c 'exit 0' & dead=$!; wait "$dead"
-# A stand-in daemon: a running process whose name is sealgate-stdiod. A link,
-# not a copy: macOS kills a copied system binary on launch.
-mkdir -p "$TMP/fakedaemon" && ln -sf "$(command -v sleep)" "$TMP/fakedaemon/sealgate-stdiod"
-"$TMP/fakedaemon/sealgate-stdiod" 120 & live=$!
+# A stand-in daemon: a running process whose name is sealgate-stdiod. A link to
+# bash, not a copy (macOS kills a copied system binary on launch) and not to
+# sleep (uutils' multicall sleep refuses to run under another name). It waits
+# in the read builtin on a FIFO, so no child outlives the kill below.
+mkdir -p "$TMP/fakedaemon" && ln -sf "$(command -v bash)" "$TMP/fakedaemon/sealgate-stdiod"
+mkfifo "$TMP/fakedaemon/hold"
+"$TMP/fakedaemon/sealgate-stdiod" -c 'read -r -t 120 _ <>"$0"' "$TMP/fakedaemon/hold" & live=$!
 try_state() {
   : >"$LOG"
   out="$(STUB_LOG="$LOG" STUB_CONNECT=1 STUB_PID="$1" STUB_CHILD_PID="$2" MESSAGE_MCP_DOWNLOAD_BASE="$BASE_URL" \
