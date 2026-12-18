@@ -1395,6 +1395,37 @@ stdiod_state_field() {
   sed -n 's/.*"'"$1"'"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$f" | head -n1
 }
 
+# The pid that wrote state.json, or nothing (an older daemon writes none).
+stdiod_pid_is_daemon() {
+  case "$(ps -p "$1" -o comm= 2>/dev/null)" in
+    *sealgate-stdiod*) return 0;;
+  esac
+  return 1
+}
+
+# connection_state, read together with the pid from ONE read of state.json,
+# and only when that pid is a running sealgate-stdiod. A daemon being stopped
+# writes its state on the way out, "connected" included, after this script has
+# deleted the file - so on macOS, where 'install' always restarts the daemon,
+# the wait below used to accept the OLD connection's verdict and submit before
+# the new one existed. The backend then saw the host offline and kept an
+# auto-approvable request pending (or, for a device deleted while connected,
+# answered 409). A daemon that was not restarted is still running, so its
+# state stands; a state with no pid (an older daemon) is taken as before.
+# The daemon's own pid is the top-level one: state.json is written
+# pretty-printed (two-space indent) and each servers[] entry has a pid of its
+# own, listed before it.
+stdiod_live_connection_state() {
+  local f snap st pid
+  f="$(stdiod_state)"
+  [ -f "$f" ] || return 0
+  snap="$(cat "$f" 2>/dev/null)" || return 0
+  st="$(printf '%s\n' "$snap" | sed -n 's/.*"connection_state"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1)"
+  pid="$(printf '%s\n' "$snap" | sed -n 's/^  "pid"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' | head -n1)"
+  if [ -n "$pid" ] && ! stdiod_pid_is_daemon "$pid"; then return 0; fi
+  printf '%s' "$st"
+}
+
 # Wait for the daemon to register with the backend. The backend refuses a
 # server request until the device has connected, and answers with a 409 that
 # looks exactly like a name conflict - so submitting before this is ready sends
@@ -1402,7 +1433,7 @@ stdiod_state_field() {
 wait_stdiod_connected() {
   local deadline=$(( SECONDS + $1 )) st
   while [ "$SECONDS" -lt "$deadline" ]; do
-    st="$(stdiod_state_field connection_state)"
+    st="$(stdiod_live_connection_state)"
     case "$st" in
       connected) return 0;;
       needs_reauth) warn "the daemon's credential was rejected (run: $PROG install --relogin)"; return 1;;

@@ -637,6 +637,34 @@ try {
         Assert ($res.Out -notmatch 'HTTP 409') "the handled 409 was shown raw:`n$($res.Out)"
         Assert ($script:SERVER_STATE -eq 'pending') "state=$($script:SERVER_STATE)"
     }
+    Check 'a state file is believed only while sealgate-stdiod still runs under its pid' {
+        $savedPath = ${function:Get-StdiodStatePath}
+        $savedName = ${function:Get-ProcessNameById}
+        $stateFile = Join-Path ([IO.Path]::GetTempPath()) "stdiod-state-$PID.json"
+        ${function:Get-StdiodStatePath} = { return $stateFile }.GetNewClosure()
+        # pid 100: a running sealgate-stdiod; 200: another program; others: nothing.
+        ${function:Get-ProcessNameById} = { param([int]$Id) switch ($Id) { 100 { 'sealgate-stdiod' } 200 { 'notepad' } default { '' } } }
+        $write = { param($daemonPid)
+            $json = '{"connection_state":"connected","servers":[{"name":"messages","pid":100}]'
+            if ($null -ne $daemonPid) { $json += ',"pid":' + $daemonPid }
+            Set-Content -Path $stateFile -Value ($json + '}')
+        }
+        try {
+            & $write 300
+            Assert ((Get-StdiodLiveConnectionState) -eq '') 'a stopped daemon''s state was believed'
+            Assert (-not (Wait-StdiodConnected 1)) 'waited past a stopped daemon''s connected'
+            & $write 200
+            Assert ((Get-StdiodLiveConnectionState) -eq '') 'a reused pid (another program) was believed'
+            & $write 100
+            Assert (Wait-StdiodConnected 1) 'a running daemon''s connected was refused'
+            & $write $null
+            Assert ((Get-StdiodLiveConnectionState) -eq 'connected') 'a state without a pid (older daemon) was refused'
+        } finally {
+            ${function:Get-StdiodStatePath} = $savedPath
+            ${function:Get-ProcessNameById} = $savedName
+            Remove-Item $stateFile -Force -ErrorAction SilentlyContinue
+        }
+    }
     Check 'the stdiod install record id is its own and a valid stdiod name' {
         $script:SG_PROFILE = 'release'
         Assert ((Get-InstallerId) -eq 'messages-release') (Get-InstallerId)
