@@ -1473,10 +1473,26 @@ function Get-StdiodStateField([string]$Key) {
 
 # Wait for the daemon to register with the backend. Submitting a server before
 # that answers with a 409 that looks exactly like a name conflict.
+# True when state.json was written by a daemon that is still running. A daemon
+# being stopped writes its state on the way out, "connected" included, after
+# this script has deleted the file, so a restart could leave the OLD
+# connection's verdict for the wait below to accept: the backend then saw the
+# host offline and kept an auto-approvable request pending. A daemon that was
+# not restarted is still running, so its state stands. No pid (an older
+# daemon) is taken as live.
+function Test-StdiodStateLive {
+    $raw = Get-StdiodStateField 'pid'
+    $statePid = 0
+    if (-not [int]::TryParse($raw, [ref]$statePid) -or $statePid -le 0) { return $true }
+    return [bool](Get-Process -Id $statePid -ErrorAction SilentlyContinue)
+}
+
 function Wait-StdiodConnected([int]$Seconds) {
     $deadline = (Get-Date).AddSeconds($Seconds)
     while ((Get-Date) -lt $deadline) {
-        switch (Get-StdiodStateField 'connection_state') {
+        $st = ''
+        if (Test-StdiodStateLive) { $st = Get-StdiodStateField 'connection_state' }
+        switch ($st) {
             'connected' { return $true }
             'needs_reauth' { Warn "the daemon's credential was rejected (run: $($script:RERUN) install --relogin)"; return $false }
             'needs_upgrade' { Warn 'the daemon is too old for this backend; update it'; return $false }

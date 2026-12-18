@@ -115,7 +115,14 @@ case "$1" in
   profiles)  echo release;;
   status)    exit "${STUB_STATUS:-4}";;
   install)   mkdir -p "$prof"
-             [ -z "${STUB_CONNECT:-}" ] || printf '{"connection_state":"connected"}\n' >"$prof/state.json";;
+             # STUB_PID: the pid the state names, as a real daemon writes it.
+             if [ -n "${STUB_CONNECT:-}" ]; then
+               if [ -n "${STUB_PID:-}" ]; then
+                 printf '{"connection_state":"connected","pid":%s}\n' "$STUB_PID" >"$prof/state.json"
+               else
+                 printf '{"connection_state":"connected"}\n' >"$prof/state.json"
+               fi
+             fi;;
   server)
     case "$2" in
       list) echo "${STUB_SERVERS:-[]}";;
@@ -383,6 +390,21 @@ out="$(STUB_LOG="$LOG" STUB_CONNECT=1 STUB_TAKEN=messages SETTLE_WAIT=0 \
   MESSAGE_MCP_DOWNLOAD_BASE="$BASE_URL" in_home "$H7" install --sg-backend https://sg.example --stdiod-tag v0.6.23 --mcp-tag v0.3.0)"; rc=$?
 check "a name really held elsewhere: three tries, then the suffixed name" \
   bash -c '[ "$(grep -c -- "server add messages --display-name" "$1")" -eq 3 ] && grep -q "server add messages-abc" "$1"' _ "$LOG"
+
+echo "== state left by a daemon that has since stopped"
+H8="$(new_home stale)"
+printf 'backend_url = "https://sg.example"\nclient_access_token = "x"\n' >"$H8/.config/sealgate-stdiod/profiles/release/config.toml"
+sh -c 'exit 0' & dead=$!; wait "$dead"
+: >"$LOG"
+out="$(STUB_LOG="$LOG" STUB_CONNECT=1 STUB_PID="$dead" MESSAGE_MCP_DOWNLOAD_BASE="$BASE_URL" \
+  in_home "$H8" install --sg-backend https://sg.example --stdiod-tag v0.6.23 --mcp-tag v0.3.0)"; rc=$?
+check "a 'connected' written by a stopped daemon is not believed" \
+  bash -c '[ "$1" -eq 0 ] && grep -q "not registering the '"'"'messages'"'"' server" <<<"$2" && ! grep -q "server add" "$3"' _ "$rc" "$out" "$LOG"
+: >"$LOG"
+out="$(STUB_LOG="$LOG" STUB_CONNECT=1 STUB_PID="$$" MESSAGE_MCP_DOWNLOAD_BASE="$BASE_URL" \
+  in_home "$H8" install --sg-backend https://sg.example --stdiod-tag v0.6.23 --mcp-tag v0.3.0)"; rc=$?
+check "one written by a running daemon is" \
+  bash -c '[ "$1" -eq 0 ] && grep -q "daemon connected" <<<"$2" && grep -q "server add messages" "$3"' _ "$rc" "$out" "$LOG"
 
 echo "== the ~/.local/bin link"
 H6="$(new_home link)"
