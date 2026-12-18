@@ -89,6 +89,7 @@ SERVER_NAME="${SERVER_NAME:-messages}"             # tunnel server name / gatewa
 # device record: `sealgate-stdiod login` issues the device identity server-side.
 DEVICE_LABEL="${DEVICE_LABEL:-$(hostname -s 2>/dev/null || echo my-mac)}"
 CONNECT_WAIT="${CONNECT_WAIT:-45}"                 # seconds to wait for the daemon to register with the backend
+SETTLE_WAIT="${SETTLE_WAIT:-3}"                    # seconds between same-name retries of a 409 (see submit_messages_server)
 STDIOD_REPO="${STDIOD_REPO:-Edison-Watch/app}"     # GitHub repo whose releases carry stdiod binaries
 STDIOD_TAG="${STDIOD_TAG:-}"                       # pin an app release tag, e.g. v0.6.6 (default: newest)
 # Daemon channel. Left UNSET, it follows the backend: the demo backend gets the
@@ -1507,26 +1508,40 @@ auto_approved() {
 # says it withdrew one, the name is free again and the add is retried once.
 # Sets ADD_OUT and returns the add's exit code.
 ADD_OUT=""
+# Show the CLI's answer, except a 409: this script handles that itself, and the
+# raw "Error: POST ... returned HTTP 409 Conflict" read like a failure before
+# the line saying what was done about it. --verbose still shows it.
+show_add_out() {
+  if [ "$1" -ne 0 ] && name_taken "$ADD_OUT"; then
+    vlog "$ADD_OUT"
+  else
+    printf '%s\n' "$ADD_OUT" | grep -viE '^[[:space:]]*$' >&2 || true
+  fi
+}
 submit_one() {
   local name="$1" rc rm_out
   ADD_OUT="$(server_add "$name")" && rc=0 || rc=$?
-  printf '%s\n' "$ADD_OUT" | grep -viE '^[[:space:]]*$' >&2 || true
+  show_add_out "$rc"
   [ "$rc" -ne 0 ] && name_taken "$ADD_OUT" || return "$rc"
   rm_out="$(sd server remove "$name" 2>&1 || true)"
   if printf '%s' "$rm_out" | grep -qi 'withdrew pending request'; then
     info "withdrew this device's pending request for '$name' (it may carry an older command); submitting it again with '$MCP_COMMAND'"
     ADD_OUT="$(server_add "$name")" && rc=0 || rc=$?
-    printf '%s\n' "$ADD_OUT" | grep -viE '^[[:space:]]*$' >&2 || true
+    show_add_out "$rc"
   fi
   return "$rc"
 }
 
+# What the submission left: approved (it runs now), pending (an admin approves
+# it first) or empty (nothing submitted). The closing step reads it.
+SERVER_STATE=""
 submit_messages_server() {
   step "Submitting the message-mcp server"
   if [ "$DRY_RUN" -eq 1 ]; then
     resolve_profile
     run sealgate-stdiod ${SG_PROFILE:+--profile "$SG_PROFILE"} server add "$SERVER_NAME" --display-name "Messages" \
       --command "$MCP_COMMAND"
+    SERVER_STATE=pending
     return 0
   fi
 
@@ -1541,6 +1556,7 @@ submit_messages_server() {
   if server_registered; then
     ok "server '$SERVER_NAME' is already approved and bound to this device"
     vlog "$already"
+    SERVER_STATE=approved
     return 0
   fi
   # A previous run may have fallen back to the suffixed name; adopt it so
@@ -1549,14 +1565,28 @@ submit_messages_server() {
     SERVER_NAME="$alt"
     ok "server '$SERVER_NAME' is already approved and bound to this device"
     vlog "$already"
+    SERVER_STATE=approved
     return 0
   fi
 
   # Capture with '&& rc=0 || rc=$?' so a non-zero add does not trip set -e.
   # `tried` is the name the messages below refer to - it may not be SERVER_NAME,
   # which only changes once an add succeeds.
-  local rc tried="$SERVER_NAME"
+  local rc tried="$SERVER_NAME" retry
   submit_one "$tried" && rc=0 || rc=$?
+
+  # A 409 is also what the backend answers while it is still registering the
+  # device: the daemon reports "connected" as soon as its socket opens, a
+  # moment before the backend has the device row again (just after a restart,
+  # or after the device was deleted in the dashboard). The CLI prints only the
+  # status, so the two cannot be told apart here. Try the same name twice more,
+  # a few seconds apart, before deciding someone else holds it.
+  for retry in 1 2; do
+    [ "$rc" -ne 0 ] && name_taken "$ADD_OUT" || break
+    vlog "409 for '$tried'; the backend may still be registering this device, retrying in ${SETTLE_WAIT}s ($retry/2)"
+    sleep "$SETTLE_WAIT"
+    submit_one "$tried" && rc=0 || rc=$?
+  done
 
   # Still taken: the name is unique across the backend, not per device, so
   # another device or user holds it. Retry once under a user-scoped name rather
@@ -1579,8 +1609,10 @@ submit_messages_server() {
   fi
   SERVER_NAME="$tried"
   if auto_approved "$ADD_OUT"; then
+    SERVER_STATE=approved
     ok "'$SERVER_NAME' ($MCP_COMMAND) is registered; no dashboard approval needed"
   else
+    SERVER_STATE=pending
     ok "submitted '$SERVER_NAME' ($MCP_COMMAND) for approval"
     todo "approve '$SERVER_NAME' as an admin: ${SG_BACKEND}  ->  Servers page (pending requests), or Overview"
     info "a 'not verified' badge before the first successful spawn is expected and does not block approval"
@@ -1699,7 +1731,10 @@ cmd_install() {
 
   printf '\n%s%s== SealGate side wired ==%s\n' "$C_BOLD" "$C_GREEN" "$C_RESET" >&2
   log "remaining human steps are printed above as 'action:' lines."
-  todo "once '$SERVER_NAME' is approved, ask your agent to link an account, e.g. 'link my WhatsApp'. It sends you a QR code or a sign-in page."
+  case "$SERVER_STATE" in
+    approved) todo "ask your agent to link an account, e.g. 'link my WhatsApp'. It sends you a QR code or a sign-in page.";;
+    pending)  todo "once '$SERVER_NAME' is approved, ask your agent to link an account, e.g. 'link my WhatsApp'. It sends you a QR code or a sign-in page.";;
+  esac
   print_result
 }
 

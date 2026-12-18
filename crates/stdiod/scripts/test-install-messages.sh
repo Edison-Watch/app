@@ -119,7 +119,13 @@ case "$1" in
   server)
     case "$2" in
       list) echo "${STUB_SERVERS:-[]}";;
-      add)  if [ "$3" = "${STUB_TAKEN:-}" ] && [ ! -e "$HOME/.stub-withdrawn-$3" ]; then
+      # STUB_UNREGISTERED=N: the first N adds 409 as a device the backend
+      # has not registered yet would.
+      add)  n=$(( $(cat "$HOME/.stub-adds" 2>/dev/null || echo 0) + 1 )); echo "$n" >"$HOME/.stub-adds"
+            if [ "$n" -le "${STUB_UNREGISTERED:-0}" ]; then
+              echo "create server request returned HTTP 409"; exit 1
+            fi
+            if [ "$3" = "${STUB_TAKEN:-}" ] && [ ! -e "$HOME/.stub-withdrawn-$3" ]; then
               echo "create server request returned HTTP 409"; exit 1
             fi
             echo "${STUB_ADD_OUT:-Submitted request '$3' for approval (request ID 7).}";;
@@ -150,7 +156,7 @@ in_home() {
   local h="$1"; shift
   HOME="$h" XDG_CONFIG_HOME="$h/.config" XDG_DATA_HOME="$h/.local/share" PATH="$BASE_PATH" \
     MESSAGE_MCP_DAEMON_PATH="$h/brew/bin:$h/.local/bin:/usr/bin:/bin" \
-    NO_COLOR=1 CONNECT_WAIT=4 bash "$SCRIPT" "$@" </dev/null 2>&1
+    NO_COLOR=1 CONNECT_WAIT=4 SETTLE_WAIT="${SETTLE_WAIT:-0}" bash "$SCRIPT" "$@" </dev/null 2>&1
 }
 mcp_bin_of() { printf '%s/.local/share/sealgate/message-mcp/message-mcp' "$1"; }
 
@@ -325,12 +331,22 @@ check "~/.local/bin/message-mcp links to the stable binary" \
 check "another device's name is not withdrawn: remove found no request of ours" \
   bash -c 'grep -qx -- "--profile release server remove messages" "$1" && ! grep -q "withdrew this device" <<<"$2"' _ "$LOG" "$out"
 check "a queued request asks for dashboard approval" has "action: approve 'messages-abc' as an admin" "$out"
+check "the 409s it handled are not shown raw" lacks "HTTP 409" "$out"
+check "a queued request links an account once approved" has "action: once 'messages-abc' is approved, ask your agent" "$out"
 : >"$LOG"
 out="$(STUB_LOG="$LOG" STUB_CONNECT=1 STUB_ADD_OUT='Registered messages (auto-approved)' MESSAGE_MCP_DOWNLOAD_BASE="$BASE_URL" \
   in_home "$H" install --sg-backend https://sg.example --stdiod-tag v0.6.23 --mcp-tag v0.3.0)"; rc=$?
 check "an auto-approved server needs no dashboard step" \
   bash -c '[ "$1" -eq 0 ] && grep -q "no dashboard approval needed" <<<"$2" && ! grep -q "action: approve" <<<"$2"' _ "$rc" "$out"
 check "a re-run keeps a current message-mcp" has 'message-mcp 0.3.0 is current' "$out"
+check "an auto-approved server is linked now, not 'once approved'" \
+  bash -c 'grep -q "action: ask your agent to link an account" <<<"$1" && ! grep -q "is approved, ask your agent" <<<"$1"' _ "$out"
+: >"$LOG"
+out="$(STUB_LOG="$LOG" STUB_CONNECT=1 STUB_SERVERS='[{"name":"messages"}]' MESSAGE_MCP_DOWNLOAD_BASE="$BASE_URL" \
+  in_home "$H" install --sg-backend https://sg.example --stdiod-tag v0.6.23 --mcp-tag v0.3.0)"; rc=$?
+check "a re-run over an approved server submits nothing" \
+  bash -c '[ "$1" -eq 0 ] && grep -q "already approved and bound to this device" <<<"$2" && ! grep -q "server add" "$3"' _ "$rc" "$out" "$LOG"
+check "and goes straight to linking an account" has "action: ask your agent to link an account" "$out"
 out="$(STUB_CONNECT= MESSAGE_MCP_DOWNLOAD_BASE="$BASE_URL" \
   in_home "$H" install --sg-backend https://sg.example --stdiod-tag v0.6.23 --mcp-tag v0.3.0)"; rc=$?
 check "no server is submitted before the daemon connects" \
@@ -348,6 +364,25 @@ check "says it withdrew its own pending request and resubmits" \
 check "the name stays 'messages' (no suffix)" \
   bash -c '[ "$(grep -c -- "server add messages --display-name Messages --command message-mcp" "$1")" -eq 2 ] && ! grep -q "messages-abc" "$1"' _ "$LOG"
 check "and the resubmitted request is reported" has "submitted 'messages' (message-mcp) for approval" "$out"
+check "the raw 409 before the withdrawal is not shown" lacks "HTTP 409" "$out"
+
+echo "== a 409 while the backend is still registering the device"
+H7="$(new_home settle)"
+printf 'backend_url = "https://sg.example"\nclient_access_token = "x"\nauthenticated_user_id = "abc123"\n' \
+  >"$H7/.config/sealgate-stdiod/profiles/release/config.toml"
+: >"$LOG"
+out="$(STUB_LOG="$LOG" STUB_CONNECT=1 STUB_UNREGISTERED=2 SETTLE_WAIT=0 STUB_ADD_OUT='Registered messages (auto-approved)' \
+  MESSAGE_MCP_DOWNLOAD_BASE="$BASE_URL" in_home "$H7" install --sg-backend https://sg.example --stdiod-tag v0.6.23 --mcp-tag v0.3.0)"; rc=$?
+check "exits 0" test "$rc" -eq 0
+check "the same name is retried, not renamed" \
+  bash -c '[ "$(grep -c -- "server add messages --display-name" "$1")" -eq 3 ] && ! grep -q "messages-abc" "$1"' _ "$LOG"
+check "and lands auto-approved" has "'messages' (message-mcp) is registered; no dashboard approval needed" "$out"
+check "nothing about another device holding it" lacks "held by another device" "$out"
+: >"$LOG"; rm -f "$H7/.stub-adds"
+out="$(STUB_LOG="$LOG" STUB_CONNECT=1 STUB_TAKEN=messages SETTLE_WAIT=0 \
+  MESSAGE_MCP_DOWNLOAD_BASE="$BASE_URL" in_home "$H7" install --sg-backend https://sg.example --stdiod-tag v0.6.23 --mcp-tag v0.3.0)"; rc=$?
+check "a name really held elsewhere: three tries, then the suffixed name" \
+  bash -c '[ "$(grep -c -- "server add messages --display-name" "$1")" -eq 3 ] && grep -q "server add messages-abc" "$1"' _ "$LOG"
 
 echo "== the ~/.local/bin link"
 H6="$(new_home link)"

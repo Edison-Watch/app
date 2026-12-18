@@ -562,6 +562,7 @@ try {
             Native = ${function:Invoke-Native}; Suffix = ${function:Get-StdiodUidSuffix}
             Reg = ${function:Test-ServerRegistered}; Prof = ${function:Get-ProfileArgs}
         }
+        $script:SETTLE_WAIT = 0
         $script:calls409 = New-Object System.Collections.Generic.List[string]
         $script:answer409 = $Answer
         try {
@@ -600,6 +601,26 @@ try {
         Assert (($res.Calls -join ' | ') -ceq 'server add messages --display-name Messages --command message-mcp | server remove messages | server add messages --display-name Messages --command message-mcp') ($res.Calls -join ' | ')
         Assert ($res.Out -match "withdrew this device's pending request for 'messages'") $res.Out
         Assert ($res.Name -eq 'messages') "name=$($res.Name)"
+        Assert ($res.Out -notmatch 'HTTP 409') "the handled 409 was shown raw:`n$($res.Out)"
+        Assert ($script:SERVER_STATE -eq 'approved') "state=$($script:SERVER_STATE)"
+    }
+    Check 'a 409 while the backend still registers the device: the same name again, not renamed' {
+        $script:added409 = 0
+        $res = Invoke-Submit409 {
+            param($line)
+            if ($line -like 'server remove *') { return @(1, 'error: no pending request named messages') }
+            if ($line -like 'server add messages *') {
+                $script:added409++
+                if ($script:added409 -le 2) { return @(1, 'error: HTTP 409 Conflict') }
+                return @(0, 'Request 9 auto-approved')
+            }
+            return @(1, '')
+        }
+        Assert ($script:added409 -eq 3) "adds=$($script:added409)"
+        Assert (-not (($res.Calls -join ' | ') -match 'messages-u42')) ($res.Calls -join ' | ')
+        Assert ($res.Name -eq 'messages') "name=$($res.Name)"
+        Assert ($res.Out -notmatch 'held by another device') $res.Out
+        Assert ($script:SERVER_STATE -eq 'approved') "state=$($script:SERVER_STATE)"
     }
     Check 'a 409 on a name held elsewhere: retried once as <name>-<uid3>' {
         $res = Invoke-Submit409 {
@@ -609,9 +630,12 @@ try {
             if ($line -like 'server add messages-u42 *') { return @(0, 'Submitted request 9 for approval') }
             return @(1, '')
         }
-        Assert (($res.Calls -join ' | ') -ceq 'server add messages --display-name Messages --command message-mcp | server remove messages | server add messages-u42 --display-name Messages --command message-mcp') ($res.Calls -join ' | ')
+        $tryOnce = 'server add messages --display-name Messages --command message-mcp | server remove messages'
+        Assert (($res.Calls -join ' | ') -ceq "$tryOnce | $tryOnce | $tryOnce | server add messages-u42 --display-name Messages --command message-mcp") ($res.Calls -join ' | ')
         Assert ($res.Out -match "'messages' is held by another device or user on this backend; retrying as 'messages-u42'") $res.Out
         Assert ($res.Out -match 'may need an admin to approve it') $res.Out
+        Assert ($res.Out -notmatch 'HTTP 409') "the handled 409 was shown raw:`n$($res.Out)"
+        Assert ($script:SERVER_STATE -eq 'pending') "state=$($script:SERVER_STATE)"
     }
     Check 'the stdiod install record id is its own and a valid stdiod name' {
         $script:SG_PROFILE = 'release'
