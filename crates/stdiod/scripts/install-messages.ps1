@@ -137,6 +137,8 @@ $script:SG_API_KEY = if ($env:SG_API_KEY) { $env:SG_API_KEY } else { '' }
 $script:SERVER_NAME = if ($env:SERVER_NAME) { $env:SERVER_NAME } else { 'messages' }
 $script:DEVICE_LABEL = if ($env:DEVICE_LABEL) { $env:DEVICE_LABEL } elseif ($env:COMPUTERNAME) { $env:COMPUTERNAME } else { 'my-pc' }
 $script:CONNECT_WAIT = if ($env:CONNECT_WAIT) { [int]$env:CONNECT_WAIT } else { 45 }
+# Seconds between same-name retries of a 409 (see Submit-MessagesServer).
+$script:SETTLE_WAIT = if ($env:SETTLE_WAIT) { [int]$env:SETTLE_WAIT } else { 3 }
 $script:STDIOD_REPO = if ($env:STDIOD_REPO) { $env:STDIOD_REPO } else { 'Edison-Watch/app' }
 $script:STDIOD_TAG = if ($env:STDIOD_TAG) { $env:STDIOD_TAG } else { '' }
 $script:STDIOD_CHANNEL_SET = [bool]$env:STDIOD_PRERELEASE
@@ -1547,26 +1549,43 @@ function Test-AutoApproved([string]$Out) { return ($Out -match '(?i)auto-approve
 # withdraws only this device's pending requests, so when it says it withdrew
 # one, the name is free again and the add is retried once. Returns the output
 # and leaves the exit code in $script:LastRc.
+# Show the CLI's answer, except a 409: this script handles that itself, and
+# the raw "HTTP 409 Conflict" line read like a failure before the line saying
+# what was done about it. --verbose still shows it.
+function Show-AddOut([string]$Out, [int]$Rc) {
+    if (-not $Out) { return }
+    if ($Rc -ne 0 -and (Test-NameTaken $Out)) { Vlog $Out; return }
+    foreach ($l in ($Out -split "`n")) { if ($l.Trim()) { Log $l } }
+}
+
 function Submit-One([string]$Name) {
     $out = Invoke-Native 'sealgate-stdiod' (Get-ServerAddArgs $Name)
     $rc = $script:LastRc
-    if ($out) { foreach ($l in ($out -split "`n")) { if ($l.Trim()) { Log $l } } }
+    Show-AddOut $out $rc
     if ($rc -ne 0 -and (Test-NameTaken $out)) {
         $rm = Invoke-Native 'sealgate-stdiod' (@(Get-ProfileArgs) + @('server', 'remove', $Name))
         if ($rm -match '(?i)withdrew pending request') {
             Info "withdrew this device's pending request for '$Name' (it may carry an older command); submitting it again with '$($script:MCP_COMMAND)'"
             $out = Invoke-Native 'sealgate-stdiod' (Get-ServerAddArgs $Name)
             $rc = $script:LastRc
-            if ($out) { foreach ($l in ($out -split "`n")) { if ($l.Trim()) { Log $l } } }
+            Show-AddOut $out $rc
         }
     }
     $script:LastRc = $rc
     return $out
 }
 
+# What the submission left: approved (it runs now), pending (an admin approves
+# it first) or empty (nothing submitted). The closing step reads it.
+$script:SERVER_STATE = ''
+
 function Submit-MessagesServer {
     Step 'Submitting the Messages server'
-    if ($script:DRY_RUN) { $null = Invoke-Live 'sealgate-stdiod' (Get-ServerAddArgs $script:SERVER_NAME); return }
+    if ($script:DRY_RUN) {
+        $null = Invoke-Live 'sealgate-stdiod' (Get-ServerAddArgs $script:SERVER_NAME)
+        $script:SERVER_STATE = 'pending'
+        return
+    }
 
     $suffix = Get-StdiodUidSuffix
     $alt = ''
@@ -1574,17 +1593,34 @@ function Submit-MessagesServer {
 
     if (Test-ServerRegistered $script:SERVER_NAME) {
         Ok "server '$($script:SERVER_NAME)' is already approved and bound to this device"
+        $script:SERVER_STATE = 'approved'
         return
     }
     if ($alt -and (Test-ServerRegistered $alt)) {
         $script:SERVER_NAME = $alt
         Ok "server '$($script:SERVER_NAME)' is already approved and bound to this device"
+        $script:SERVER_STATE = 'approved'
         return
     }
 
     $tried = $script:SERVER_NAME
     $out = Submit-One $tried
     $rc = $script:LastRc
+
+    # A 409 is also what the backend answers while it is still registering the
+    # device: the daemon reports "connected" as soon as its socket opens, a
+    # moment before the backend has the device row again (just after a
+    # restart, or after the device was deleted in the dashboard). The CLI
+    # prints only the status, so the two cannot be told apart here. Try the
+    # same name twice more, a few seconds apart, before deciding someone else
+    # holds it.
+    foreach ($retry in 1..2) {
+        if ($rc -eq 0 -or -not (Test-NameTaken $out)) { break }
+        Vlog "409 for '$tried'; the backend may still be registering this device, retrying in $($script:SETTLE_WAIT)s ($retry/2)"
+        Start-Sleep -Seconds $script:SETTLE_WAIT
+        $out = Submit-One $tried
+        $rc = $script:LastRc
+    }
 
     # Still taken: names are unique across the backend, not per device, so
     # another device or user holds it. Retry once under a user-scoped name.
@@ -1606,9 +1642,11 @@ function Submit-MessagesServer {
     }
     $script:SERVER_NAME = $tried
     if (Test-AutoApproved $out) {
+        $script:SERVER_STATE = 'approved'
         Ok "'$($script:SERVER_NAME)' ($($script:MCP_COMMAND), $($script:MCP_EXE)) is registered; no dashboard approval needed"
         Info "Messages is wired up. To check the daemon's connection, run 'sealgate-stdiod status'."
     } else {
+        $script:SERVER_STATE = 'pending'
         Ok "submitted '$($script:SERVER_NAME)' ($($script:MCP_COMMAND), $($script:MCP_EXE)) for approval"
         Todo "approve '$($script:SERVER_NAME)' as an admin: $($script:SG_BACKEND)  ->  Servers page (pending requests), or Overview"
         Info "a 'not verified' badge before the first successful spawn is expected and does not block approval"
@@ -1709,23 +1747,20 @@ function Invoke-CmdInstall {
     Ensure-StdiodAuth
     Ensure-StdiodSupervised
 
-    $submitted = $false
     if ($script:DRY_RUN) {
         Submit-MessagesServer
-        $submitted = $true
     } elseif (-not $script:STDIOD_CONNECTED) {
         Warn "not registering the '$($script:SERVER_NAME)' server: the daemon has not registered its device yet"
         Todo "check 'sealgate-stdiod status', then re-run: $($script:RERUN) install"
     } else {
         Submit-MessagesServer
-        $submitted = $true
     }
     Ensure-AgentSkill
     Write-Diag ''
     Write-Diag '== SealGate side wired ==' 'Green'
-    if ($submitted) {
-        Todo "ask your agent to link an account, e.g. 'link my WhatsApp'. It sends you a QR code or a sign-in page."
-    }
+    $link = "ask your agent to link an account, e.g. 'link my WhatsApp'. It sends you a QR code or a sign-in page."
+    if ($script:SERVER_STATE -eq 'approved') { Todo $link }
+    elseif ($script:SERVER_STATE -eq 'pending') { Todo "once '$($script:SERVER_NAME)' is approved, $link" }
     Log "remaining human steps are printed above as 'action:' lines."
     Write-Result
 }
