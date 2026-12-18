@@ -1,0 +1,57 @@
+name: stdiod Messages installer (Windows)
+
+permissions:
+  contents: read
+
+# Runs crates/stdiod/scripts/install-messages.ps1 on a real Windows runner under
+# both Windows PowerShell 5.1 (what every Windows 10/11 ships) and PowerShell 7.
+# The checks live in test-install-messages-windows.ps1: static analysis, the
+# CLI surface, a full --dry-run, message-mcp from a fake release (checksum
+# refusals included), a real download + verification of the daemon exe, the
+# Scheduled Task with a stub credential, and an uninstall that keeps a daemon
+# another install still uses. The device login needs a human, so it is out of
+# reach here by design.
+#
+# A workflow of its own rather than a step in stdiod-installer-windows.yml:
+# each test expects a runner without a SealGate sign-in or daemon, and the
+# Beeper test leaves both behind.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'crates/stdiod/scripts/install-messages.ps1'
+      - 'crates/stdiod/scripts/test-install-messages-windows.ps1'
+      - '.github/workflows/stdiod-installer-messages-windows.yml'
+  pull_request:
+    paths:
+      - 'crates/stdiod/scripts/install-messages.ps1'
+      - 'crates/stdiod/scripts/test-install-messages-windows.ps1'
+      - '.github/workflows/stdiod-installer-messages-windows.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: ${{ matrix.shell }}
+    runs-on: windows-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shell: [powershell, pwsh]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # The test treats the process running it as the shell under test (it
+      # spawns the installer from its own exe), so the matrix picks the exe
+      # here; the step's own shell is only a launcher.
+      - name: Run installer checks
+        shell: pwsh
+        env:
+          NO_COLOR: '1'
+        run: |
+          & ${{ matrix.shell }} -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "${{ github.workspace }}\crates\stdiod\scripts\test-install-messages-windows.ps1"
+          exit $LASTEXITCODE
