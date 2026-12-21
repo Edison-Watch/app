@@ -15,21 +15,30 @@
 # agent ("link my WhatsApp"): the server answers with a QR code or a sign-in
 # page. So nothing here asks for an account, a token or a desktop app.
 #
+# The server is registered as message-mcp's npm launcher, not the binary:
+#   npx -y https://github.com/<repo>/releases/latest/download/message-mcp-npm.tgz --channel <stable|demo>
+# Each time the daemon starts it, the launcher downloads, checksum-verifies,
+# caches and updates the message-mcp binary for its channel, so this script
+# never downloads or updates message-mcp itself. The channel follows the
+# backend (demo for a demo backend, else stable; MESSAGE_MCP_CHANNEL pins it).
+# A dashboard auto-approves exactly that launch, so the args must not change.
+#
 # What it automates:
-#   1. Install prerequisites, behind the --install-deps consent gate:
-#      `sealgate-stdiod` as a prebuilt checksum-verified release binary, and
-#      the message-mcp release binary (also checksum-verified) at a stable
-#      path, so the registered server command never changes across updates.
-#      No Rust toolchain, no Node and no checkout are needed on this path.
-#      `--from-source` opts into a cargo build of the daemon instead.
+#   1. Install prerequisites, behind the --install-deps consent gate: node/npx
+#      (the official Node.js LTS build, checksum-verified, into ~/.local: no
+#      package manager, no sudo) and `sealgate-stdiod` as a prebuilt
+#      checksum-verified release binary. No Rust toolchain and no checkout are
+#      needed on this path. `--from-source` opts into a cargo build of the
+#      daemon instead.
 #   2. Authorize this device to SealGate via the stdiod browser/device flow
 #      (`sealgate-stdiod login`; no API key paste, no step-up dance).
 #   3. Supervise the tunnel daemon (`sealgate-stdiod install`).
-#   4. Submit message-mcp as a tunnel server (`sealgate-stdiod server add`,
-#      which requests admin approval).
+#   4. Submit the message-mcp launcher as a tunnel server (`sealgate-stdiod
+#      server add`, which requests admin approval unless the dashboard
+#      auto-approves it).
 #   5. Install SealGate's agent skill for the AI agents on this machine
-#      (`sealgate-stdiod setup install-skills`, which needs npx; skip it with
-#      --no-skills). Best effort: without Node it is skipped with a hint.
+#      (`sealgate-stdiod setup install-skills`, which runs on npx; skip it with
+#      --no-skills). Best effort.
 #
 # What still needs a human (each one printed with the exact action):
 #   A. Approve the submitted `messages` server in the SealGate dashboard, if
@@ -38,7 +47,7 @@
 #
 # End-to-end topology once those are done:
 #   AI client --MCP--> SealGate Gateway --WS tunnel--> sealgate-stdiod
-#     --stdio--> message-mcp --> WhatsApp / Telegram / LinkedIn / ...
+#     --stdio--> npx launcher --> message-mcp --> WhatsApp / Telegram / LinkedIn / ...
 #
 # Built to be driven by an agent or a human: every input is a flag or an
 # UPPER_SNAKE env var, nothing blocks on a prompt unless you pass --interactive,
@@ -101,13 +110,16 @@ STDIOD_TAG="${STDIOD_TAG:-}"                       # pin an app release tag, e.g
 if [ -n "${STDIOD_PRERELEASE:-}" ]; then STDIOD_CHANNEL_SET=1; else STDIOD_CHANNEL_SET=0; fi
 STDIOD_PRERELEASE="${STDIOD_PRERELEASE:-0}"        # 1 = demo channel (-beta tags), 0 = stable
 
-# message-mcp: where its releases live, which one to take, and where it goes.
+# message-mcp: the repo whose releases carry the npm launcher. The launch the
+# server is registered with is built from it (mcp_launch_args); a dashboard
+# auto-approves only the Edison-Watch/message-mcp one.
 MESSAGE_MCP_REPO="${MESSAGE_MCP_REPO:-Edison-Watch/message-mcp}"
-MESSAGE_MCP_TAG="${MESSAGE_MCP_TAG:-}"             # pin a message-mcp release, e.g. v0.3.0 (default: newest)
-# Root of the release downloads; <tag>/<asset> is appended. Tests point it at
-# a local fake release (file:// or a loopback HTTP server).
-MESSAGE_MCP_DOWNLOAD_BASE="${MESSAGE_MCP_DOWNLOAD_BASE:-https://github.com/$MESSAGE_MCP_REPO/releases/download}"
-MESSAGE_MCP_DOWNLOAD_BASE="${MESSAGE_MCP_DOWNLOAD_BASE%/}"
+MESSAGE_MCP_LAUNCHER_URL="https://github.com/$MESSAGE_MCP_REPO/releases/latest/download/message-mcp-npm.tgz"
+# The launcher's release channel: stable or demo. Empty follows the backend
+# (see resolve_mcp_channel).
+MESSAGE_MCP_CHANNEL="${MESSAGE_MCP_CHANNEL:-}"
+NODE_VERSION="${NODE_VERSION:-}"                   # pin the userspace Node build, e.g. v24.20.0 (default: newest LTS)
+NODE_VERSION_FALLBACK="v24.20.0"                   # used when nodejs.org's version listing is unreachable
 
 DRY_RUN=0
 # Installing prerequisites is the default: this is delivered as a curl|bash
@@ -117,7 +129,7 @@ DRY_RUN=0
 # --dry-run still previews without acting.
 INSTALL_DEPS=1
 # Not prompting is defaulted by cmd_install, NOT here: confirm() is also what
-# guards `uninstall`, which withdraws the server and removes the binary. A
+# guards `uninstall`, which withdraws the server. A
 # global default would auto-approve that too.
 ASSUME_YES=0
 YES_SET=0        # 1 once --yes or --interactive has spoken for it
@@ -205,8 +217,8 @@ confirm() {
 # install` report any gap. Windows has its own installer: this script cannot
 # work there under Git Bash (no launchd/systemd, and the release binaries are
 # different assets), so it hands over to install-messages.ps1. WSL is a Linux
-# system to this script: it works when the VM runs systemd, and the daemon and
-# message-mcp then live inside the VM.
+# system to this script: it works when the VM runs systemd, and the daemon,
+# Node and message-mcp then live inside the VM.
 # Typed into PowerShell itself: wrapping it in `powershell -ExecutionPolicy
 # Bypass -Command "..."` starts a process whose command line Defender flags.
 if [ -n "$BAKED_BACKEND" ]; then
@@ -259,7 +271,10 @@ parse_flags() {
       --sg-api-key)   needval $# "$1" "${2:-}"; SG_API_KEY="$2"; shift 2;;
       --server-name)  needval $# "$1" "${2:-}"; SERVER_NAME="$2"; shift 2;;
       --device-label) needval $# "$1" "${2:-}"; DEVICE_LABEL="$2"; shift 2;;
-      --mcp-tag)      needval $# "$1" "${2:-}"; MESSAGE_MCP_TAG="$2"; shift 2;;
+      --node-version) needval $# "$1" "${2:-}"; NODE_VERSION="$2"; shift 2;;
+      # Gone with the binary download: the launcher picks the release.
+      --mcp-tag)      die "--mcp-tag is no longer supported: message-mcp updates itself through its npm launcher, which always runs the newest release on its channel" \
+                        "drop --mcp-tag; to choose the channel set MESSAGE_MCP_CHANNEL=stable|demo";;
       --no-open)      NO_OPEN=1; shift;;
       --relogin)      RELOGIN=1; shift;;
       # Implies --relogin: a new device record is pointless without a new login.
@@ -788,31 +803,18 @@ ensure_stdiod_bin() {
 }
 
 # ---------------------------------------------------------------------------
-# message-mcp binary: download the release binary to a stable path
+# Node (npx): runs message-mcp's launcher
 # ---------------------------------------------------------------------------
-# The release workflow of Edison-Watch/message-mcp publishes, per tag v<VER>:
-#   message-mcp-<goos>-<goarch>.tar.gz   (darwin|linux x amd64|arm64), holding
-#                                        the binary `message-mcp` at its root
-#   checksums.txt                        sha256sum lines: "<hex>  <asset>"
-# The binary goes to one fixed path, next to (not inside) the desktop app's
-# ~/.local/share/sealgate/bin. The server is registered with that absolute
-# path, so an update replaces the file and never has to touch the
-# registration. A VERSION file beside it records the release it came from.
+# node/npx is installed WITHOUT a package manager or sudo: the official Node.js
+# prebuilt tarball is downloaded into ~/.local and its binaries linked onto PATH,
+# so a machine without Homebrew needs no admin password. Homebrew is only a
+# fallback when it is already there. npx runs message-mcp's launcher (the
+# registered server command) and installs the agent skill. Same code as
+# install-beeper.sh; keep them in step.
 
-message_mcp_dir() { printf '%s' "${XDG_DATA_HOME:-$HOME/.local/share}/sealgate/message-mcp"; }
-message_mcp_bin() { printf '%s/message-mcp' "$(message_mcp_dir)"; }
-
-# message-mcp keeps linked accounts and messages in os.UserConfigDir()/message-mcp
-# (cmd/message-mcp/main.go defaultDataDir). Only `uninstall --purge` touches it.
-message_mcp_data_dir() {
-  case "$(uname -s)" in
-    Darwin) printf '%s' "$HOME/Library/Application Support/message-mcp";;
-    *)      printf '%s' "${XDG_CONFIG_HOME:-$HOME/.config}/message-mcp";;
-  esac
-}
-
-# This machine's release asset, or return 1 when none is built for it.
-message_mcp_asset() {
+# Map this machine to the Node.js dist os/arch tokens. Echoes "<os> <arch>",
+# or returns 1 when nodejs.org publishes no build for it.
+node_dist_platform() {
   local os arch
   case "$(uname -s)" in
     Darwin) os="darwin";;
@@ -821,242 +823,176 @@ message_mcp_asset() {
   esac
   case "$(uname -m)" in
     arm64|aarch64) arch="arm64";;
-    x86_64|amd64)  arch="amd64";;
+    x86_64|amd64)  arch="x64";;
     *) return 1;;
   esac
-  printf 'message-mcp-%s-%s.tar.gz' "$os" "$arch"
+  printf '%s %s' "$os" "$arch"
 }
 
-# Sets MCP_TARGET_TAG once per run: the pinned --mcp-tag, else the newest
-# release. MCP_LOOKUP says why it is empty: "none" (the repo has no release
-# yet) or "unreachable" (GitHub could not be asked). Cached like
-# resolve_stdiod_target_tag, so every step of one run agrees on one tag.
-MCP_TARGET_TAG=""
-MCP_LOOKUP=""
-MCP_TARGET_RESOLVED=0
-resolve_mcp_target_tag() {
-  [ "$MCP_TARGET_RESOLVED" -eq 1 ] && return 0
-  MCP_TARGET_RESOLVED=1
-  if [ -n "$MESSAGE_MCP_TAG" ]; then
-    # A bare version (0.3.0) is taken as its tag (v0.3.0).
-    case "$MESSAGE_MCP_TAG" in v*) MCP_TARGET_TAG="$MESSAGE_MCP_TAG";; *) MCP_TARGET_TAG="v$MESSAGE_MCP_TAG";; esac
-    MCP_LOOKUP="pinned"
-    return 0
-  fi
-  local body code
-  body="$(mktemp)"
-  # The API answers 404 for a repo with no release, which is a real answer,
-  # unlike a network failure or a rate limit.
-  code="$(curl -sS -m 15 -o "$body" -w '%{http_code}' \
-    "https://api.github.com/repos/$MESSAGE_MCP_REPO/releases/latest" 2>/dev/null || true)"
-  case "$code" in
-    200) MCP_TARGET_TAG="$(grep -oE '"tag_name": *"[^"]*"' "$body" | sed -E 's/.*"([^"]*)"$/\1/' | head -n 1 || true)";;
-    404) MCP_LOOKUP="none";;
-  esac
-  rm -f "$body"
-  if [ -z "$MCP_TARGET_TAG" ] && [ "$MCP_LOOKUP" != "none" ]; then
-    # Rate-limited or blocked API: github.com's own /releases/latest redirects
-    # to /releases/tag/<tag>, or to /releases when there is none.
-    local loc
-    loc="$(curl -sSI -m 15 "https://github.com/$MESSAGE_MCP_REPO/releases/latest" 2>/dev/null \
-      | tr -d '\r' | awk 'tolower($1) == "location:" { print $2; exit }' || true)"
-    case "$loc" in
-      */releases/tag/*) MCP_TARGET_TAG="${loc##*/releases/tag/}";;
-      */releases|*/releases/) MCP_LOOKUP="none";;
-    esac
-  fi
-  if [ -n "$MCP_TARGET_TAG" ]; then MCP_LOOKUP="latest"
-  elif [ "$MCP_LOOKUP" != "none" ]; then MCP_LOOKUP="unreachable"; fi
+# Newest Node.js LTS version tag (e.g. v24.20.0), from the dist listing. The tab
+# table is one release per line, newest first; column 10 is the LTS codename
+# ("-" for non-LTS lines), so the first row whose column 10 is not "-" is the
+# current LTS. Empty on any failure; the caller falls back to a pinned version.
+latest_node_lts() {
+  curl -fsSL -m 15 "https://nodejs.org/dist/index.tab" 2>/dev/null \
+    | awk -F'\t' 'NR>1 && $10 != "-" && $10 != "" { print $1; exit }'
 }
 
-# The die() for an empty MCP_TARGET_TAG, worded for why it is empty.
-die_no_mcp_tag() {
-  if [ "$MCP_LOOKUP" = "none" ]; then
-    die "message-mcp has no release yet (https://github.com/$MESSAGE_MCP_REPO/releases)" \
-      "wait for the first message-mcp release, then re-run: $PROG ${1:-install}"
-  fi
-  die "could not look up the newest message-mcp release on $MESSAGE_MCP_REPO (GitHub unreachable or rate-limited)" \
-    "check connectivity to api.github.com, or pin one: $PROG ${1:-install} --mcp-tag <tag> (list them: $PROG tags)"
-}
-
-# The version the installed message-mcp reports ('message-mcp 0.3.0' -> 0.3.0),
-# else the VERSION receipt, else nothing (not installed).
-message_mcp_installed_version() {
-  local bin v=""
-  bin="$(message_mcp_bin)"
-  [ -x "$bin" ] || return 0
-  v="$("$bin" --version 2>/dev/null | awk 'NR == 1 { print $NF }' || true)"
-  if [ -z "$v" ] && [ -f "$(message_mcp_dir)/VERSION" ]; then
-    v="$(tag_version "$(head -n 1 "$(message_mcp_dir)/VERSION")")"
-  fi
-  printf '%s' "$v"
-}
-
-# Download + verify + install message-mcp $MCP_TARGET_TAG to the stable path.
-# Returns 1 on a recoverable miss (unsupported platform, missing asset or
-# checksums, a binary that will not run here). A checksum MISMATCH is never
-# recoverable and dies on the spot, as for the daemon.
-install_message_mcp() {
-  local asset tag base dir want got dest bin
-  asset="$(message_mcp_asset)" \
-    || { warn "no message-mcp build for $(uname -s)/$(uname -m)"; return 1; }
-  tag="$MCP_TARGET_TAG"
-  base="$MESSAGE_MCP_DOWNLOAD_BASE/$tag"
-  dest="$(message_mcp_dir)"; bin="$(message_mcp_bin)"
-  step "downloading message-mcp ($tag)"
+# Download + verify + link the official Node.js build into ~/.local. Returns 1 on
+# any recoverable miss (unsupported platform, download/listing failure) so the
+# caller can fall back to Homebrew or a manual step. A checksum MISMATCH is never
+# recoverable and dies on the spot, matching install_stdiod_prebuilt.
+install_node_userspace() {
+  local plat os arch ver dir base tarball want got name
+  local libdir="$HOME/.local/lib/nodejs" bindir="$HOME/.local/bin"
+  plat="$(node_dist_platform)" \
+    || { info "no official Node.js build for $(uname -s)/$(uname -m)"; return 1; }
+  os="${plat%% *}"; arch="${plat##* }"
+  # || true: under `set -e` a failed command substitution (latest_node_lts when
+  # nodejs.org is unreachable) would abort here, before the fallback below.
+  ver="${NODE_VERSION:-$(latest_node_lts || true)}"; [ -n "$ver" ] || ver="$NODE_VERSION_FALLBACK"
+  name="node-${ver}-${os}-${arch}"
+  tarball="${name}.tar.gz"
+  base="https://nodejs.org/dist/${ver}"
+  step "downloading Node.js ${ver} (${os}-${arch}, userspace - no sudo)"
   dir="$(mktemp -d)"
-  if ! curl_quiet -m 300 -o "$dir/$asset" "$base/$asset"; then
-    warn "release $tag has no asset '$asset' (or the download failed)"
+  if ! curl_quiet -m 300 -o "$dir/$tarball" "$base/$tarball"; then
+    warn "could not download $tarball from nodejs.org"
     rm -rf "$dir"; return 1
   fi
-  if ! curl_quiet -m 60 -o "$dir/checksums.txt" "$base/checksums.txt"; then
-    warn "release $tag has no checksums.txt; refusing the unverified archive"
+  if ! curl_quiet -m 60 -o "$dir/SHASUMS256.txt" "$base/SHASUMS256.txt"; then
+    warn "could not download Node's SHASUMS256.txt; refusing the unverified tarball"
     rm -rf "$dir"; return 1
   fi
-  want="$(grep -E "[[:space:]]\*?$asset\$" "$dir/checksums.txt" | awk '{print $1}' | head -n 1 || true)"
-  got="$(sha256_of "$dir/$asset")"
+  # || true: a no-match grep exits 1, which under `set -e` + pipefail would abort
+  # here before the empty-`want` check below turns it into the checksum die.
+  want="$(grep -E "[[:space:]]\*?${tarball}\$" "$dir/SHASUMS256.txt" | awk '{print $1}' | head -n1 || true)"
+  got="$(sha256_of "$dir/$tarball")"
   if [ -z "$want" ] || [ "$want" != "$got" ]; then
     rm -rf "$dir"
-    die "checksum mismatch for $asset from message-mcp $tag (expected ${want:-<absent>}, got $got)" \
-      "the release assets may be corrupt or tampered with; retry later, or pin another release: $PROG install --mcp-tag <tag>"
+    die "checksum mismatch for $tarball (expected ${want:-<absent>}, got $got)" \
+      "retry, or install Node yourself from https://nodejs.org and re-run: $PROG install"
   fi
-  mkdir -p "$dir/x"
-  if ! tar -xzf "$dir/$asset" -C "$dir/x" 2>/dev/null || [ ! -f "$dir/x/message-mcp" ]; then
-    warn "$asset does not hold a message-mcp binary at its root"
-    rm -rf "$dir"; return 1
+  if ! tar -xzf "$dir/$tarball" -C "$dir" 2>/dev/null; then
+    warn "could not extract $tarball"; rm -rf "$dir"; return 1
   fi
-  chmod +x "$dir/x/message-mcp"
-  # curl sets no quarantine flag, but a copy fetched another way may carry
-  # one, and Gatekeeper would then stop the daemon's child at its first spawn.
-  [ "$(uname -s)" = "Darwin" ] && xattr -d com.apple.quarantine "$dir/x/message-mcp" 2>/dev/null || true
-  if ! "$dir/x/message-mcp" --version >/dev/null 2>&1; then
-    warn "downloaded message-mcp does not run on this machine ('--version' failed)"
-    rm -rf "$dir"; return 1
-  fi
-  # Same swap as the daemon: copy under a temporary name in the target folder,
-  # then rename over the old file. The rename is atomic, so the registered path
-  # always holds the old binary or the new one, and the new inode keeps macOS
-  # from killing a re-signed binary written over in place.
-  local staged="$dest/.message-mcp.new.$$"
-  if [ -d "$bin" ]; then
-    rm -rf "$dir"
-    warn "$bin is a directory, not the message-mcp binary; move it out of the way and re-run"
-    return 1
-  fi
-  if ! mkdir -p "$dest" || ! cp "$dir/x/message-mcp" "$staged" || ! chmod +x "$staged" \
-      || ! mv -f "$staged" "$bin" || [ ! -x "$bin" ]; then
-    rm -f "$staged"; rm -rf "$dir"
-    warn "could not put the new message-mcp in $dest (disk full or not writable?)"
-    return 1
-  fi
+  mkdir -p "$libdir" "$bindir"
+  # ${name:?} guards against a wipe of the whole nodejs dir if name ever resolved
+  # empty (it never should - ver has a non-empty fallback - but rm -rf earns the belt).
+  rm -rf "${libdir:?}/${name:?}"
+  mv "$dir/$name" "$libdir/$name"
   rm -rf "$dir"
-  printf '%s\n' "$tag" >"$dest/VERSION" 2>/dev/null || true
-  ok "installed message-mcp $tag -> $bin (sha256 verified)"
+  # Link the entry points into ~/.local/bin (already this script's PATH dir for
+  # stdiod). npm/npx in the dist are symlinks to ../lib/node_modules/... resolved
+  # from the dist's own bin/, so linking the dist bin/ files keeps them working,
+  # and their `#!/usr/bin/env node` shebang finds the node we just linked.
+  local f
+  for f in node npm npx; do
+    ln -sf "$libdir/$name/bin/$f" "$bindir/$f"
+  done
+  PATH="$bindir:$PATH"
+  command -v npx >/dev/null 2>&1 || { warn "Node linked but npx is still not on PATH"; return 1; }
+  ok "installed Node.js ${ver} -> $libdir/$name (node/npm/npx linked into $bindir)"
+  case ":$PATH_AT_LAUNCH:" in
+    *":$bindir:"*) ;;
+    *) todo "add $bindir to your PATH (e.g. append 'export PATH=\"\$HOME/.local/bin:\$PATH\"' to your shell profile)";;
+  esac
   return 0
 }
 
-# install's entry point for message-mcp, under the same consent model as the
-# daemon. Brings an installed copy to the target release, never to an older
-# one; a failed version lookup keeps an installed copy, as for the daemon.
-MCP_UPGRADED=0
-ensure_message_mcp() {
-  local installed want bin
-  bin="$(message_mcp_bin)"
-  installed="$(message_mcp_installed_version)"
-  if [ -n "$installed" ]; then
-    resolve_mcp_target_tag
-    if [ -z "$MCP_TARGET_TAG" ]; then
-      warn "could not look up the newest message-mcp release; keeping message-mcp $installed"
-      return 0
-    fi
-    want="$(tag_version "$MCP_TARGET_TAG")"
-    if ! version_newer "$installed" "$want"; then
-      ok "$(mcp_current_line "$installed" "$want")"
-      return 0
-    fi
-    if [ "$DRY_RUN" -eq 1 ]; then
-      info "would update message-mcp $installed -> $want ($bin)"
-      return 0
-    fi
-    info "updating message-mcp $installed -> $want"
-    install_message_mcp \
-      || die "could not update message-mcp to $MCP_TARGET_TAG (see the warnings above); $installed is still installed" \
-             "retry, or pin a release with --mcp-tag <tag> (list them: $PROG tags)"
-    MCP_UPGRADED=1
-    return 0
-  fi
+# One entry point for getting node/npx, honoring the shared consent model
+# (--install-deps or --interactive to attempt, confirmed unless --yes; --dry-run
+# previews). Userspace download first; an existing Homebrew is only a fallback.
+ensure_node() {
+  command -v npx >/dev/null 2>&1 && return 0
+  local fix="install Node from https://nodejs.org (userspace, no sudo), then re-run: $PROG install"
   if [ "$DRY_RUN" -eq 1 ]; then
-    info "dep 'message-mcp' missing; would download the ${MESSAGE_MCP_TAG:-newest} release binary to $bin"
+    info "dep 'npx' missing; would download the official Node.js LTS build into ~/.local (userspace, no sudo)"
     return 0
   fi
   if [ "$INSTALL_DEPS" -eq 0 ] && [ "$INTERACTIVE" -eq 0 ]; then
-    die "'message-mcp' is not installed" "re-run with --install-deps"
+    die "'npx' is not installed" "$fix, or re-run with --install-deps to fetch a userspace Node automatically"
   fi
-  resolve_mcp_target_tag
-  [ -n "$MCP_TARGET_TAG" ] || die_no_mcp_tag install
-  confirm "message-mcp is missing. Download the $MCP_TARGET_TAG release binary to $bin now?" \
-    || die "declined; 'message-mcp' not installed" "re-run with --install-deps"
-  install_message_mcp && return 0
-  die "could not install message-mcp $MCP_TARGET_TAG (see the warnings above)" \
-    "check https://github.com/$MESSAGE_MCP_REPO/releases for an asset matching $(uname -s)/$(uname -m), or pin one with --mcp-tag <tag>"
-}
-
-mcp_current_line() {
-  if [ "$1" = "$2" ]; then
-    printf 'message-mcp %s is current' "$1"
-  else
-    printf 'message-mcp %s is newer than the newest release (%s); left as is' "$1" "$2"
+  confirm "Node (npx) is missing. Download the official Node.js LTS build into ~/.local now (no sudo)?" \
+    || die "declined; 'npx' not installed" "$fix"
+  install_node_userspace && return 0
+  # Only if the download could not be had: an existing brew can still provide
+  # node. Never bootstrap brew for this - that would reintroduce the password
+  # gate the userspace path exists to avoid.
+  if command -v brew >/dev/null 2>&1; then
+    warn "userspace Node download failed; falling back to 'brew install node'"
+    step "installing node via: brew install --quiet node"
+    brew install --quiet node && command -v npx >/dev/null 2>&1 \
+      && { ok "installed node via Homebrew"; return 0; }
   fi
+  die "could not install Node (npx)" \
+    "$fix, or pin a version with NODE_VERSION=vX.Y.Z (e.g. $NODE_VERSION_FALLBACK) and re-run"
 }
 
 # ---------------------------------------------------------------------------
-# The registered command: bare `message-mcp`, found on the daemon's PATH
+# message-mcp: the launch the server is registered with
 # ---------------------------------------------------------------------------
+# The server runs message-mcp's npm launcher through npx. The launcher keeps
+# the binary itself current: on every start it downloads the newest release on
+# its channel, checksum-verifies it and caches it (~/Library/Caches/message-mcp
+# or the XDG cache), so nothing here downloads, links or updates message-mcp.
+#
 # A dashboard auto-approves a device server only when its launch matches the
-# marketplace entry exactly: command `message-mcp`, no args. An absolute path
-# differs per user, so it would always wait for an admin. The binary stays at
-# its stable path, and ~/.local/bin/message-mcp links to it: the daemon's
-# PATH holds ~/.local/bin on both platforms (launchd plist, systemd unit).
+# catalog entry exactly: command npx, args [-y, <launcher url>, --channel,
+# <channel>]. Any other arg (or an absolute path to npx) waits for an admin.
 
+# The launcher's channel: MESSAGE_MCP_CHANNEL when set, else demo for a demo
+# backend (the same test as resolve_stdiod_channel) and stable otherwise. Runs
+# after resolve_backend, so a backend inherited from the saved session counts.
+MCP_CHANNEL=""
+resolve_mcp_channel() {
+  case "$MESSAGE_MCP_CHANNEL" in
+    stable|demo) MCP_CHANNEL="$MESSAGE_MCP_CHANNEL"; return 0;;
+    "") ;;
+    *) die "MESSAGE_MCP_CHANNEL must be 'stable' or 'demo', not '$MESSAGE_MCP_CHANNEL'" \
+         "unset MESSAGE_MCP_CHANNEL to follow the backend, or set it to stable or demo";;
+  esac
+  case "$SG_BACKEND" in
+    *//demo-*|*//*-demo.*) MCP_CHANNEL=demo;;
+    *)                     MCP_CHANNEL=stable;;
+  esac
+}
+
+# The registered launch: command npx with these args, in this order.
+MCP_COMMAND="npx"
+mcp_launch_args() {
+  MCP_ARGS=(-y "$MESSAGE_MCP_LAUNCHER_URL" --channel "$MCP_CHANNEL")
+}
+# The launch for people to read: the URL is long and always the same.
+mcp_launch_short() { printf 'npx ... --channel %s' "$MCP_CHANNEL"; }
+
+# The old version of this script downloaded the binary here and linked it from
+# ~/.local/bin, registering the server as the bare command 'message-mcp'. A
+# server approved that way still launches them, so install leaves them alone;
+# uninstall removes them.
+message_mcp_dir() { printf '%s' "${XDG_DATA_HOME:-$HOME/.local/share}/sealgate/message-mcp"; }
+message_mcp_bin() { printf '%s/message-mcp' "$(message_mcp_dir)"; }
 message_mcp_link() { printf '%s/.local/bin/message-mcp' "$HOME"; }
 
-# What the server is registered with. ensure_message_mcp_link falls back to
-# the absolute path when the link cannot be made.
-MCP_COMMAND="message-mcp"
-
-# True when the link exists and points at this script's binary.
+# True when the link exists and points at the old script's binary.
 message_mcp_link_ours() {
   local link; link="$(message_mcp_link)"
   [ -L "$link" ] && [ "$(readlink "$link")" = "$(message_mcp_bin)" ]
 }
 
-ensure_message_mcp_link() {
-  local link bin
-  link="$(message_mcp_link)"; bin="$(message_mcp_bin)"
-  if message_mcp_link_ours; then
-    ok "$link -> $bin"
-    return 0
-  fi
-  if [ -e "$link" ] && [ ! -L "$link" ]; then
-    # A real file someone else put there (another install of message-mcp).
-    # Not ours to replace, so register the absolute path instead.
-    warn "$link is a file this script did not install; leaving it, and registering the server by its absolute path"
-    warn "the dashboard then cannot auto-approve the server: an admin approves it by hand"
-    todo "to get auto-approval, move $link out of the way and re-run: $PROG install"
-    MCP_COMMAND="$bin"
-    return 0
-  fi
-  # Absent, or a symlink (a dangling one included): (re)point it at ours.
-  if [ "$DRY_RUN" -eq 1 ]; then
-    run ln -sfn "$bin" "$link"
-    return 0
-  fi
-  if mkdir -p "$(dirname "$link")" && ln -sfn "$bin" "$link"; then
-    ok "linked $link -> $bin"
-  else
-    warn "could not create $link; registering the server by its absolute path, so an admin approves it by hand"
-    MCP_COMMAND="$bin"
-  fi
+# True when the old script's binary or link is still on this machine.
+legacy_message_mcp_present() {
+  [ -e "$(message_mcp_bin)" ] || message_mcp_link_ours
+}
+
+# message-mcp keeps linked accounts and messages in os.UserConfigDir()/message-mcp
+# (cmd/message-mcp/main.go defaultDataDir), whichever way it was launched.
+# Only `uninstall --purge` touches it.
+message_mcp_data_dir() {
+  case "$(uname -s)" in
+    Darwin) printf '%s' "$HOME/Library/Application Support/message-mcp";;
+    *)      printf '%s' "${XDG_CONFIG_HOME:-$HOME/.config}/message-mcp";;
+  esac
 }
 
 # The PATH the daemon gives its children, in its order:
@@ -1072,43 +1008,42 @@ daemon_path() {
   esac
 }
 
-# Where the daemon finds `message-mcp`, or nothing.
-daemon_resolves_message_mcp() {
+# Where the daemon finds `npx`, or nothing.
+daemon_resolves_npx() {
   local d IFS=:
   for d in $(daemon_path); do
-    [ -n "$d" ] && [ -x "$d/message-mcp" ] && [ ! -d "$d/message-mcp" ] && { printf '%s' "$d/message-mcp"; return 0; }
+    [ -n "$d" ] && [ -x "$d/npx" ] && [ ! -d "$d/npx" ] && { printf '%s' "$d/npx"; return 0; }
   done
   return 0
 }
 
-# Says where the daemon's `message-mcp` comes from; warns, with the fix, when
-# another copy comes first. Returns 1 when the daemon would not run ours.
-report_message_mcp_resolution() {
-  local found link fix
-  link="$(message_mcp_link)"
-  found="$(daemon_resolves_message_mcp)"
+# One line on whether the daemon can start the launcher. Returns 1 when npx is
+# missing here or not on the daemon's PATH.
+report_npx() {
+  local here found
+  here="$(command -v npx 2>/dev/null || true)"
+  if [ -z "$here" ]; then
+    warn "npx is not installed, so the daemon cannot start message-mcp's launcher"
+    todo "run: $PROG install (it installs Node into ~/.local, no sudo)"
+    return 1
+  fi
+  found="$(daemon_resolves_npx)"
   if [ -z "$found" ]; then
-    warn "the daemon finds no 'message-mcp' on its PATH ($(daemon_path))"
-    todo "re-run: $PROG install (it links $link)"
+    warn "npx is at $here, but not on the daemon's PATH ($(daemon_path))"
+    todo "re-run: $PROG install (it installs Node into ~/.local/bin, which the daemon searches)"
     return 1
   fi
-  if [ "$found" = "$link" ]; then
-    if message_mcp_link_ours; then
-      ok "the daemon runs 'message-mcp' from $link -> $(message_mcp_bin)"
-      [ "$(uname -s)" = "Darwin" ] || info "on Linux the daemon puts your login shell's PATH first; a message-mcp there would win"
-      return 0
-    fi
-    warn "the daemon runs 'message-mcp' from $link, which is not this script's binary"
-    todo "move $link out of the way and re-run: $PROG install"
-    return 1
-  fi
-  warn "another message-mcp shadows this script's: the daemon runs $found (it comes before $link on the daemon's PATH)"
-  case "$found" in
-    /opt/homebrew/*|/usr/local/*) fix="if Homebrew installed it: brew uninstall message-mcp; otherwise remove $found";;
-    *) fix="remove or rename $found";;
-  esac
-  todo "$fix, or keep it: that copy then serves the 'messages' server"
-  return 1
+  ok "npx: the daemon runs $found"
+  [ "$(uname -s)" = "Darwin" ] || info "on Linux the daemon puts your login shell's PATH first; an npx there would win"
+  return 0
+}
+
+# One line on the old script's binary, when it is still here.
+report_legacy_message_mcp() {
+  local bin v; bin="$(message_mcp_bin)"
+  [ -e "$bin" ] || return 0
+  v="$("$bin" --version 2>/dev/null | awk 'NR == 1 { print $NF }' || true)"
+  info "an older install left message-mcp ${v:+$v }at $bin; the launcher does not use it (uninstall removes it)"
 }
 
 ensure_deps() {
@@ -1116,16 +1051,14 @@ ensure_deps() {
   require_supported_platform
   need_cmd curl
   need_cmd tar
-  # No Node: message-mcp is a native binary. Node only matters for the
-  # agent skill at the end, which is best effort (ensure_agent_skill).
+  # npx runs message-mcp's launcher, the registered server command.
+  ensure_node
   ensure_stdiod_bin
-  ensure_message_mcp
-  ensure_message_mcp_link
-  [ "$DRY_RUN" -eq 1 ] || [ "$MCP_COMMAND" != "message-mcp" ] || report_message_mcp_resolution || true
   if [ "$DRY_RUN" -eq 1 ]; then
     info "deps: preview only (nothing was installed)"
   else
-    ok "sealgate-stdiod and message-mcp present"
+    ok "npx and sealgate-stdiod present"
+    report_npx || true
   fi
 }
 
@@ -1476,10 +1409,8 @@ ensure_stdiod_supervised() {
   # On macOS 'install' boots the unit out and back in, which already restarts
   # it onto the new binary. systemd's 'enable --now' leaves a running unit
   # alone, so an updated binary there needs an explicit restart.
-  # A replaced message-mcp needs the same restart: a running child keeps the
-  # old file open until the daemon spawns it again.
-  if { [ "$STDIOD_UPGRADED" -eq 1 ] || [ "$MCP_UPGRADED" -eq 1 ]; } && [ "$(uname -s)" != "Darwin" ]; then
-    run sealgate-stdiod restart || warn "could not restart the daemon onto the new binaries; run: sealgate-stdiod restart"
+  if [ "$STDIOD_UPGRADED" -eq 1 ] && [ "$(uname -s)" != "Darwin" ]; then
+    run sealgate-stdiod restart || warn "could not restart the daemon onto the new binary; run: sealgate-stdiod restart"
   fi
   [ "$DRY_RUN" -eq 1 ] && return 0
   info "waiting up to ${CONNECT_WAIT}s for the daemon to register with the backend"
@@ -1496,7 +1427,7 @@ ensure_stdiod_supervised() {
 }
 
 # ---------------------------------------------------------------------------
-# Step 4: submit the message-mcp stdio server for approval
+# Step 4: submit the message-mcp launcher as a stdio server for approval
 # ---------------------------------------------------------------------------
 # Under device authorization, `server add` submits a request scoped to this
 # exact device (POST /api/v1/client/mcp-requests). An org admin approves it once
@@ -1511,9 +1442,19 @@ stdiod_uid_suffix() {
     "$f" 2>/dev/null | head -n1 | cut -c1-3
 }
 
+# The `server add` argv after the name. Every arg goes as --arg=VALUE: clap
+# would read a separate `--arg -y` or `--arg --channel` as its own option.
+server_add_argv() {
+  local a
+  mcp_launch_args
+  ADD_ARGV=(--display-name "Messages" --command "$MCP_COMMAND")
+  for a in "${MCP_ARGS[@]}"; do ADD_ARGV+=("--arg=$a"); done
+}
+
 # Submit one server by name. Echoes the CLI output; returns its exit code.
 server_add() {
-  sd server add "$1" --display-name "Messages" --command "$MCP_COMMAND" 2>&1
+  server_add_argv
+  sd server add "$1" "${ADD_ARGV[@]}" 2>&1
 }
 
 # True when the add failed with a 409, which the backend uses for a name that
@@ -1534,11 +1475,22 @@ auto_approved() {
 
 # One `server add` for NAME, with one repair: a 409 can be this device's own
 # pending request for the name, left by an earlier run (perhaps with an older
-# command, such as the absolute path earlier versions of this script sent).
+# command, such as the bare 'message-mcp' earlier versions of this script sent).
 # `server remove` withdraws only this device's pending requests, so when it
 # says it withdrew one, the name is free again and the add is retried once.
 # Sets ADD_OUT and returns the add's exit code.
 ADD_OUT=""
+# An approved server is left alone. When the old script's binary or link is
+# still here, that server was most likely approved with the old launch (bare
+# 'message-mcp', not self-updating): say how to move it to the launcher.
+already_approved() {
+  ok "server '$SERVER_NAME' is already approved and bound to this device"
+  vlog "the server list does not show its command, so it is left as it is"
+  if legacy_message_mcp_present; then
+    info "'$SERVER_NAME' was likely approved with the old launch (the 'message-mcp' binary at $(message_mcp_bin), which does not update itself); to move to the self-updating launcher, remove '$SERVER_NAME' in the dashboard (${SG_BACKEND}, Servers page), then re-run: $PROG install"
+  fi
+  SERVER_STATE=approved
+}
 # Show the CLI's answer, except a 409: this script handles that itself, and the
 # raw "Error: POST ... returned HTTP 409 Conflict" read like a failure before
 # the line saying what was done about it. --verbose still shows it.
@@ -1556,7 +1508,7 @@ submit_one() {
   [ "$rc" -ne 0 ] && name_taken "$ADD_OUT" || return "$rc"
   rm_out="$(sd server remove "$name" 2>&1 || true)"
   if printf '%s' "$rm_out" | grep -qi 'withdrew pending request'; then
-    info "withdrew this device's pending request for '$name' (it may carry an older command); submitting it again with '$MCP_COMMAND'"
+    info "withdrew this device's pending request for '$name' (it may carry an older command); submitting it again with '$(mcp_launch_short)'"
     ADD_OUT="$(server_add "$name")" && rc=0 || rc=$?
     show_add_out "$rc"
   fi
@@ -1567,11 +1519,11 @@ submit_one() {
 # it first) or empty (nothing submitted). The closing step reads it.
 SERVER_STATE=""
 submit_messages_server() {
-  step "Submitting the message-mcp server"
+  step "Submitting the message-mcp server ($(mcp_launch_short))"
   if [ "$DRY_RUN" -eq 1 ]; then
     resolve_profile
-    run sealgate-stdiod ${SG_PROFILE:+--profile "$SG_PROFILE"} server add "$SERVER_NAME" --display-name "Messages" \
-      --command "$MCP_COMMAND"
+    server_add_argv
+    run sealgate-stdiod ${SG_PROFILE:+--profile "$SG_PROFILE"} server add "$SERVER_NAME" "${ADD_ARGV[@]}"
     SERVER_STATE=pending
     return 0
   fi
@@ -1581,22 +1533,18 @@ submit_messages_server() {
   [ -n "$suffix" ] && alt="${SERVER_NAME}-${suffix}"
 
   # The server list shows names only, not the command an approved server
-  # runs. One approved from an earlier version of this script launches the
-  # absolute path, which still exists, so it keeps working as it is.
-  local already="the server list does not show its command; one approved with an older command still runs the same binary"
+  # runs, so an approved server is left as it is. One approved from an earlier
+  # version of this script launches the bare 'message-mcp' (the link and
+  # binary it installed, which stay for it), and is not self-updating.
   if server_registered; then
-    ok "server '$SERVER_NAME' is already approved and bound to this device"
-    vlog "$already"
-    SERVER_STATE=approved
+    already_approved
     return 0
   fi
   # A previous run may have fallen back to the suffixed name; adopt it so
   # re-running does not submit a second server.
   if [ -n "$alt" ] && SERVER_NAME="$alt" server_registered; then
     SERVER_NAME="$alt"
-    ok "server '$SERVER_NAME' is already approved and bound to this device"
-    vlog "$already"
-    SERVER_STATE=approved
+    already_approved
     return 0
   fi
 
@@ -1641,10 +1589,10 @@ submit_messages_server() {
   SERVER_NAME="$tried"
   if auto_approved "$ADD_OUT"; then
     SERVER_STATE=approved
-    ok "'$SERVER_NAME' ($MCP_COMMAND) is registered; no dashboard approval needed"
+    ok "'$SERVER_NAME' ($(mcp_launch_short)) is registered; no dashboard approval needed"
   else
     SERVER_STATE=pending
-    ok "submitted '$SERVER_NAME' ($MCP_COMMAND) for approval"
+    ok "submitted '$SERVER_NAME' ($(mcp_launch_short)) for approval"
     todo "approve '$SERVER_NAME' as an admin: ${SG_BACKEND}  ->  Servers page (pending requests), or Overview"
     info "a 'not verified' badge before the first successful spawn is expected and does not block approval"
   fi
@@ -1656,9 +1604,13 @@ submit_messages_server() {
 print_result() {
   local mcp_url="${SG_BACKEND}/mcp"
   if [ "$JSON" -eq 1 ]; then
-    printf '{"mcp_url":"%s","server":"%s","device_label":"%s","message_mcp":"%s","command":"%s"}\n' \
+    # command + args are the registered launch; channel is the launcher's.
+    local a args=""
+    mcp_launch_args
+    for a in "${MCP_ARGS[@]}"; do args="${args:+$args,}\"$(json_escape "$a")\""; done
+    printf '{"mcp_url":"%s","server":"%s","device_label":"%s","command":"%s","args":[%s],"channel":"%s"}\n' \
       "$(json_escape "$mcp_url")" "$(json_escape "$SERVER_NAME")" "$(json_escape "$DEVICE_LABEL")" \
-      "$(json_escape "$(message_mcp_bin)")" "$(json_escape "$MCP_COMMAND")"
+      "$(json_escape "$MCP_COMMAND")" "$args" "$(json_escape "$MCP_CHANNEL")"
     return 0
   fi
   local b=$C_BOLD g=$C_GREEN d=$C_DIM r=$C_RESET
@@ -1666,6 +1618,7 @@ print_result() {
   printf '%smcp_url:%s %s%s%s\n' "$b" "$r" "$g" "$mcp_url" "$r"
   printf '%sserver:%s  %s (gateway prefix: %s_*)\n' "$b" "$r" "$SERVER_NAME" "$SERVER_NAME"
   printf '%sdevice:%s  %s (display label)\n' "$b" "$r" "$DEVICE_LABEL"
+  printf '%slaunch:%s  %s (message-mcp %s channel; updates itself)\n' "$b" "$r" "$(mcp_launch_short)" "$MCP_CHANNEL"
   if [ -n "$SG_API_KEY" ]; then
     printf '\n%s# add to Claude Code (gateway auth uses your SealGate API key):%s\n' "$d" "$r"
     printf 'claude mcp add sealgate %s -t http -H "Authorization: Bearer %s" -s user\n' "$mcp_url" "$SG_API_KEY"
@@ -1677,18 +1630,13 @@ print_result() {
 
 # SealGate's agent skill (sealgate-gateway), installed by the daemon for the
 # AI agents on this machine through the pinned skills.sh CLI, which runs on
-# npx. Best effort: on a failure the daemon tries again when it next starts.
-# This script installs no Node for it (message-mcp itself needs none), so
-# without npx the step is skipped with the command to run later. --no-skills
-# (or SEALGATE_SKIP_SKILLS=1) records the opt-out instead.
+# npx (ensure_node put it there). Best effort: on a failure the daemon tries
+# again when it next starts. --no-skills (or SEALGATE_SKIP_SKILLS=1) records
+# the opt-out instead.
 ensure_agent_skill() {
   step "SealGate agent skill"
   if [ "$NO_SKILLS" -eq 1 ]; then
     info "skipped (--no-skills): neither this script nor the daemon installs it"
-    return 0
-  fi
-  if ! command -v npx >/dev/null 2>&1; then
-    info "skipped: it installs through npx and Node is not installed; once it is, run: sealgate-stdiod setup install-skills"
     return 0
   fi
   local has=0; stdiod_has_skills || has=$?
@@ -1770,16 +1718,20 @@ cmd_install() {
 }
 
 # update: bring sealgate-stdiod to the newest release on this device's channel
-# (or to --stdiod-tag) and message-mcp to its newest release (or to --mcp-tag),
-# each only when that release is NEWER than the installed one, then restart the
-# supervised daemon once so it and its message-mcp child run the new binaries.
-# Never downgrades. No login or server steps: the server's command is the
-# stable path, which the update replaces in place.
+# (or to --stdiod-tag) when that release is NEWER than the installed one, then
+# restart the supervised daemon. Never downgrades. No login or server steps.
+# message-mcp is not this command's: its launcher updates it every time the
+# daemon starts it, so a restart is all it ever needs.
 #
-# --check only reports: exit 0 when both are current, 10 when either has an
+# --check only reports: exit 0 when the daemon is current, 10 when it has an
 # update, 1 on error. 10, not 2: 2 is what argument parsers (and
 # 'sealgate-stdiod' itself, for a mistyped flag) exit with. --json prints one
-# object on stdout either way.
+# object on stdout either way:
+#   {"stdiod":{"installed","latest","channel","owner","update_available"},
+#    "message_mcp":{"self_updating":true,"channel":"stable|demo"},
+#    "update_available":<the daemon's>}
+# (message_mcp used to carry installed/latest/path/update_available for the
+# binary this script downloaded; the launcher owns that now.)
 cmd_update() {
   [ "$YES_SET" -eq 0 ] && ASSUME_YES=1
   require_supported_platform
@@ -1799,82 +1751,40 @@ cmd_update() {
   want="$(tag_version "$STDIOD_TARGET_TAG")"
   local current=1; version_newer "$installed" "$want" && current=0
 
-  local mcp_installed mcp_want mcp_current=1
-  mcp_installed="$(message_mcp_installed_version)"
-  resolve_mcp_target_tag
-  [ -n "$MCP_TARGET_TAG" ] || die_no_mcp_tag update
-  mcp_want="$(tag_version "$MCP_TARGET_TAG")"
-  version_newer "$mcp_installed" "$mcp_want" && mcp_current=0
-
   if [ "$JSON" -eq 1 ]; then
-    printf '{"stdiod":{"installed":"%s","latest":"%s","channel":"%s","owner":"%s","update_available":%s},"message_mcp":{"installed":"%s","latest":"%s","path":"%s","update_available":%s},"update_available":%s}\n' \
+    printf '{"stdiod":{"installed":"%s","latest":"%s","channel":"%s","owner":"%s","update_available":%s},"message_mcp":{"self_updating":true,"channel":"%s"},"update_available":%s}\n' \
       "$(json_escape "$installed")" "$(json_escape "$want")" \
       "$([ "$STDIOD_PRERELEASE" = "1" ] && printf beta || printf stable)" \
       "$owner" "$([ "$current" -eq 1 ] && printf false || printf true)" \
-      "$(json_escape "$mcp_installed")" "$(json_escape "$mcp_want")" "$(json_escape "$(message_mcp_bin)")" \
-      "$([ "$mcp_current" -eq 1 ] && printf false || printf true)" \
-      "$([ "$current" -eq 1 ] && [ "$mcp_current" -eq 1 ] && printf false || printf true)"
+      "$(json_escape "$MCP_CHANNEL")" \
+      "$([ "$current" -eq 1 ] && printf false || printf true)"
   fi
   step "sealgate-stdiod ${installed:-?} installed; newest $(stdiod_channel_name): $want"
-  step "message-mcp ${mcp_installed:-(not installed)}; newest: $mcp_want"
-  if [ "$current" -eq 1 ] && [ "$mcp_current" -eq 1 ]; then
+  info "message-mcp updates itself: its launcher fetches the newest $MCP_CHANNEL release each time the daemon starts it"
+  if [ "$current" -eq 1 ]; then
     ok "$(stdiod_current_line "$installed" "$want")"
-    ok "$(mcp_current_line "$mcp_installed" "$mcp_want")"
     # The daemon is not restarted here, but its next start must see the opt-out.
     [ "$CHECK_ONLY" -eq 1 ] || record_skill_opt_out
     return 0
   fi
   if [ "$CHECK_ONLY" -eq 1 ]; then
-    if [ "$current" -eq 0 ]; then
-      warn "sealgate-stdiod update available: ${installed:-?} -> $want"
-      todo "$(stdiod_update_hint "$owner")"
-    fi
-    if [ "$mcp_current" -eq 0 ]; then
-      warn "message-mcp update available: ${mcp_installed:-(not installed)} -> $mcp_want"
-      todo "run: $PROG update"
-    fi
+    warn "sealgate-stdiod update available: ${installed:-?} -> $want"
+    todo "$(stdiod_update_hint "$owner")"
     exit 10
   fi
-  # A daemon this script does not own is left to its owner, but message-mcp
-  # is always this script's, so its update still goes ahead.
-  local do_stdiod=0
-  if [ "$current" -eq 0 ]; then
-    if [ "$owner" = "oneliner" ]; then
-      do_stdiod=1
-    elif [ "$mcp_current" -eq 1 ]; then
-      die "this sealgate-stdiod is not one this script updates ($owner), so it is left alone" \
-          "$(stdiod_update_hint "$owner")"
-    else
-      warn "sealgate-stdiod ${installed:-?} is outdated, but it is not one this script updates ($owner)"
-      todo "$(stdiod_update_hint "$owner")"
-    fi
-  fi
-  local what=""
-  [ "$do_stdiod" -eq 1 ] && what="sealgate-stdiod ${installed:-?} -> $want"
-  [ "$mcp_current" -eq 0 ] && what="${what:+$what, }message-mcp ${mcp_installed:-(not installed)} -> $mcp_want"
-  confirm "update $what and restart the daemon?" || die "aborted" ""
+  [ "$owner" = "oneliner" ] \
+    || die "this sealgate-stdiod is not one this script updates ($owner), so it is left alone" \
+           "$(stdiod_update_hint "$owner")"
+  confirm "update sealgate-stdiod ${installed:-?} -> $want and restart the daemon?" || die "aborted" ""
   if [ "$DRY_RUN" -eq 1 ]; then
-    [ "$do_stdiod" -eq 1 ] && info "would download $STDIOD_TARGET_TAG and replace $HOME/.local/bin/sealgate-stdiod"
-    [ "$mcp_current" -eq 0 ] && info "would download message-mcp $MCP_TARGET_TAG and replace $(message_mcp_bin)"
+    info "would download $STDIOD_TARGET_TAG and replace $HOME/.local/bin/sealgate-stdiod"
     info "would restart the daemon"
     return 0
   fi
-  if [ "$do_stdiod" -eq 1 ]; then
-    install_stdiod_prebuilt \
-      || die "could not update sealgate-stdiod to $STDIOD_TARGET_TAG (see the warnings above); ${installed:-the old version} is still installed" \
-             "retry, or pin a release with --stdiod-tag <tag> (list them: $PROG tags)"
-  fi
-  if [ "$mcp_current" -eq 0 ]; then
-    install_message_mcp \
-      || die "could not update message-mcp to $MCP_TARGET_TAG (see the warnings above); ${mcp_installed:-nothing} is still installed" \
-             "retry, or pin a release with --mcp-tag <tag> (list them: $PROG tags)"
-  fi
-  # Normally already there; a fresh message-mcp (update installs a missing
-  # one) needs it for the registered 'message-mcp' command.
-  ensure_message_mcp_link
+  install_stdiod_prebuilt \
+    || die "could not update sealgate-stdiod to $STDIOD_TARGET_TAG (see the warnings above); ${installed:-the old version} is still installed" \
+           "retry, or pin a release with --stdiod-tag <tag> (list them: $PROG tags)"
   record_skill_opt_out
-  # The daemon keeps a running message-mcp child on the old file (the rename
-  # leaves its inode alive), so a restart is what moves the child over too.
   if restart_stdiod_if_supervised; then
     info "waiting up to ${CONNECT_WAIT}s for the daemon to reconnect"
     if wait_stdiod_connected "$CONNECT_WAIT"; then
@@ -1907,35 +1817,15 @@ doctor_stdiod_version() {
   fi
 }
 
-# Doctor lines on message-mcp: present at the stable path, runs, and how its
-# version compares with the newest release (informational, like the daemon's).
-# Returns 1 when it is missing or does not run.
+# Doctor lines on message-mcp: the daemon must find npx to start the launcher,
+# which keeps message-mcp itself current. Returns 1 when npx is missing here or
+# not on the daemon's PATH.
 doctor_message_mcp() {
-  local bin v receipt=""
-  bin="$(message_mcp_bin)"
-  if [ ! -x "$bin" ]; then
-    warn "message-mcp missing at $bin (run: $PROG install)"
-    return 1
-  fi
-  [ -f "$(message_mcp_dir)/VERSION" ] && receipt="$(head -n 1 "$(message_mcp_dir)/VERSION")"
-  if ! v="$("$bin" --version 2>/dev/null | awk 'NR == 1 { print $NF }')" || [ -z "$v" ]; then
-    warn "message-mcp at $bin does not run ('--version' failed)"
-    todo "reinstall it: $PROG install"
-    return 1
-  fi
-  ok "message-mcp $v at $bin${receipt:+ (installed from $receipt)}"
-  report_message_mcp_resolution || true
-  resolve_mcp_target_tag
-  if [ -z "$MCP_TARGET_TAG" ]; then
-    if [ "$MCP_LOOKUP" = "none" ]; then info "message-mcp has no release yet"
-    else info "could not look up the newest message-mcp release"; fi
-  elif version_newer "$v" "$(tag_version "$MCP_TARGET_TAG")"; then
-    warn "message-mcp $v is outdated: newest is $(tag_version "$MCP_TARGET_TAG")"
-    todo "run: $PROG update"
-  else
-    ok "$(mcp_current_line "$v" "$(tag_version "$MCP_TARGET_TAG")")"
-  fi
-  return 0
+  local rc=0
+  report_npx || rc=1
+  info "message-mcp runs as $(mcp_launch_short); the launcher downloads, verifies and updates it on every start"
+  report_legacy_message_mcp
+  return "$rc"
 }
 
 # One doctor line on SealGate's agent skill, read from the daemon's record of
@@ -2001,15 +1891,15 @@ cmd_doctor() {
   if [ "$allgood" -eq 1 ]; then ok "core checks passed"; else die "some checks failed (see above)" "$fix"; fi
 }
 
-# tags: list the releases the two binaries can be pulled from, so --stdiod-tag
-# and --mcp-tag do not have to be guessed. The rows are DATA and go to stdout;
-# headings and hints go to stderr. Every row is TAG KIND FOR-THIS-MACHINE, where
-# KIND is the daemon's channel (stable/demo) or 'message-mcp':
+# tags: list the releases the daemon binary can be pulled from, so --stdiod-tag
+# does not have to be guessed. The rows are DATA and go to stdout; headings and
+# hints go to stderr. Every row is TAG CHANNEL FOR-THIS-MACHINE:
 #
 #   newest daemon for this machine:
-#     install-messages.sh tags | awk '$2 != "message-mcp" && $3 == "yes" { print $1; exit }'
-#   newest message-mcp:
-#     install-messages.sh tags | awk '$2 == "message-mcp" && $3 == "yes" { print $1; exit }'
+#     install-messages.sh tags | awk '$3 == "yes" { print $1; exit }'
+#
+# message-mcp has no rows: its launcher always runs the newest release on its
+# channel, so there is no tag to pin.
 cmd_tags() {
   local pair asset has_jq=1 json
   command -v jq >/dev/null 2>&1 || {
@@ -2042,48 +1932,25 @@ cmd_tags() {
     warn "no prebuilt sealgate-stdiod exists for $(uname -s)/$(uname -m); build it instead: $PROG install --from-source"
   fi
   log ""
-  asset="$(message_mcp_asset || true)"
-  step "Releases on $MESSAGE_MCP_REPO${asset:+ carrying $asset}"
-  json="$(curl_quiet -m 20 "https://api.github.com/repos/$MESSAGE_MCP_REPO/releases?per_page=100")" \
-    || die "could not reach the GitHub API" "check connectivity, or browse https://github.com/$MESSAGE_MCP_REPO/releases"
-  if ! printf '%s' "$json" | grep -q '"tag_name"'; then
-    info "message-mcp has no release yet"
-  else
-    printf '%-24s %-11s %s\n' "TAG" "KIND" "BINARY" >&2
-    if [ "$has_jq" -eq 1 ]; then
-      printf '%s' "$json" | jq -r --arg a "$asset" '
-        sort_by(.tag_name | [scan("[0-9]+") | tonumber]) | reverse | .[]
-        | select(.draft | not)
-        | [ .tag_name, "message-mcp",
-            (if any(.assets[]?; .name == $a) then "yes" else "no" end)
-          ] | @tsv' \
-        | awk -F'\t' '{ printf "%-24s %-11s %s\n", $1, $2, $3 }'
-    else
-      printf '%s' "$json" \
-        | grep -oE '"tag_name": *"[^"]*"' \
-        | sed -E 's/.*"([^"]*)"$/\1/' \
-        | awk '{ printf "%-24s %-11s %s\n", $1, "message-mcp", "unknown" }'
-    fi
-  fi
-  log ""
-  info "install from one:   $PROG install --stdiod-tag <tag> --mcp-tag <tag>"
+  info "install from one:   $PROG install --stdiod-tag <tag>"
   info "newest stable:      $PROG install            (or --release)"
   info "newest demo build:  $PROG install --demo     (or --stdiod-prerelease)"
+  info "message-mcp is not listed: its launcher runs the newest release on its channel ($MCP_CHANNEL)"
 }
 
 cmd_status() {
   need_cmd sealgate-stdiod
   local st
   run sealgate-stdiod status && st=0 || st=$?
-  local bin v; bin="$(message_mcp_bin)"
-  if [ -x "$bin" ] && v="$("$bin" --version 2>/dev/null | awk 'NR == 1 { print $NF }')" && [ -n "$v" ]; then
-    ok "message-mcp $v: $bin"
-    report_message_mcp_resolution || true
-  elif [ -e "$bin" ]; then
-    warn "message-mcp at $bin does not run ('--version' failed); reinstall: $PROG install"
+  local node_v
+  if command -v node >/dev/null 2>&1 && node_v="$(node --version 2>/dev/null)" && [ -n "$node_v" ]; then
+    ok "Node $node_v: $(command -v node)"
   else
-    warn "message-mcp is not installed at $bin (run: $PROG install)"
+    warn "Node is not installed (run: $PROG install)"
   fi
+  report_npx || true
+  info "message-mcp runs as $(mcp_launch_short) and updates itself"
+  report_legacy_message_mcp
   return "$st"
 }
 
@@ -2137,7 +2004,7 @@ other_install_record() {
 #   - a daemon from before profiles has no records: it is stopped only when
 #     no other server is left.
 cmd_uninstall() {
-  confirm "withdraw the '$SERVER_NAME' request/server, remove message-mcp and uninstall this install (the stdiod daemon stays while other servers or SealGate installs use it)?" || die "aborted" ""
+  confirm "withdraw the '$SERVER_NAME' request/server and uninstall this install (the stdiod daemon stays while other servers or SealGate installs use it)?" || die "aborted" ""
   if [ "$PURGE" -eq 1 ]; then
     confirm "also delete message-mcp's data in $(message_mcp_data_dir) (linked accounts and stored messages)?" \
       || die "aborted; nothing was removed" "drop --purge to keep the data"
@@ -2199,10 +2066,11 @@ cmd_uninstall() {
     warn "sealgate-stdiod is not on PATH, so no server was withdrawn, no daemon was stopped and no agent skill removed"
     todo "if it is installed elsewhere, run '<path>/sealgate-stdiod server remove $SERVER_NAME', then '<path>/sealgate-stdiod uninstall'"
   fi
-  # The binary goes even when the daemon stays: its server was withdrawn
-  # above, so nothing spawns it any more.
+  # A binary and link an older version of this script installed go even when
+  # the daemon stays: the server was withdrawn above, so nothing spawns them.
   # The link only when it is ours: a message-mcp someone else put in
-  # ~/.local/bin stays.
+  # ~/.local/bin stays. The launcher's own cache is left to the launcher, and
+  # Node to whoever else may use it.
   if message_mcp_link_ours; then
     run rm -f "$(message_mcp_link)"
     [ "$DRY_RUN" -eq 1 ] || ok "removed $(message_mcp_link)"
@@ -2246,7 +2114,9 @@ install-messages.sh - wire message-mcp into the SealGate MCP gateway (macOS; Lin
 
 message-mcp lets an AI agent read and reply to your WhatsApp, Telegram, Google
 Messages, Messenger, Instagram, LinkedIn, X DMs and LINE from this computer.
-This installs it with the SealGate tunnel daemon and registers it as a server.
+This installs Node and the SealGate tunnel daemon and registers message-mcp's
+npm launcher as a server; the launcher downloads, verifies and updates
+message-mcp itself every time it starts.
 On Windows use install-messages.ps1 instead (same commands and flags), from PowerShell:
   $WINDOWS_ONE_LINER
 
@@ -2254,16 +2124,17 @@ Usage:
   $PROG [command] [flags]        (no command runs 'install')
 
 Commands:
-  install     Deps (daemon + message-mcp), device auth, supervise daemon, submit the server.
-              Re-running it also updates what this script installed.
-  update      Update sealgate-stdiod and message-mcp to their newest releases and restart
-              the daemon (--check: report only; exit 10 when either has an update)
-  doctor      Check prerequisites and current state, including both versions (read-only)
-  status      Show stdiod daemon + message-mcp status
-  tags        List releases the sealgate-stdiod and message-mcp binaries can be pulled from
+  install     Deps (Node/npx + daemon), device auth, supervise daemon, submit the server.
+              Re-running it also updates the daemon this script installed.
+  update      Update sealgate-stdiod to its newest release and restart the daemon
+              (--check: report only; exit 10 when it has an update). message-mcp
+              needs no update: its launcher keeps it current.
+  doctor      Check prerequisites and current state (read-only)
+  status      Show stdiod daemon, Node/npx and message-mcp launch status
+  tags        List releases the sealgate-stdiod binary can be pulled from
   mcp-url     Print the SealGate MCP URL and client snippet
-  uninstall   Withdraw the server, remove message-mcp, and remove the supervisor unit
-              when no other server or SealGate install uses the daemon
+  uninstall   Withdraw the server, and remove the supervisor unit when no other
+              server or SealGate install uses the daemon
 
 Common flags (also settable as UPPER_SNAKE env vars):
   --sg-backend URL     SealGate backend        (SG_BACKEND, default $SG_BACKEND)
@@ -2284,25 +2155,27 @@ Common flags (also settable as UPPER_SNAKE env vars):
   --device-label TEXT  Label for this script's own output only (DEVICE_LABEL,
                        default this host's short name). It does NOT name the
                        stdiod device record.
-  --mcp-tag TAG        Pin the message-mcp release, e.g. v0.3.0 (MESSAGE_MCP_TAG,
-                       default: the newest release of $MESSAGE_MCP_REPO).
-                       message-mcp installs to $(message_mcp_bin),
-                       linked from $(message_mcp_link); the server is
-                       registered as the bare command 'message-mcp', which a
-                       dashboard can auto-approve (MESSAGE_MCP_DOWNLOAD_BASE
-                       overrides the download root).
+                       The server is registered as message-mcp's npm launcher:
+                         npx -y https://github.com/$MESSAGE_MCP_REPO/releases/latest/download/message-mcp-npm.tgz --channel <channel>
+                       which a dashboard can auto-approve. The channel follows the
+                       backend (demo for a demo backend, else stable);
+                       MESSAGE_MCP_CHANNEL=stable|demo pins it. message-mcp itself
+                       is downloaded, verified and updated by the launcher, so
+                       there is no message-mcp tag to pin (--mcp-tag is gone).
   --no-skills          Do not install SealGate's agent skill (sealgate-gateway) for the
                        AI agents on this machine, and keep the daemon from installing it
                        (SEALGATE_SKIP_SKILLS=1 does the same; 'update' records it too).
-                       The skill installs through npx; without Node it is skipped.
   --no-open            Headless device auth: print the approval URL, do not open a browser
   --relogin            Force a fresh device authorization even if already authorized
   --new-device         Register as a NEW device instead of re-binding to the one
                        this machine already has. Implies --relogin.
   --no-install-deps    Do not install missing deps; print the manual step instead.
-  --install-deps       On by default. Auto-install missing deps: sealgate-stdiod
-                       (prebuilt release download, no Rust needed) and message-mcp
-                       (release download). Both are sha256-verified. No sudo.
+  --install-deps       On by default. Auto-install missing deps: node/npx (official
+                       Node.js LTS download into ~/.local, no sudo, no password)
+                       and sealgate-stdiod (prebuilt release download, no Rust
+                       needed). Both are sha256-verified.
+  --node-version VER   Pin the userspace Node.js build, e.g. v24.20.0 (NODE_VERSION,
+                       default: newest LTS from nodejs.org).
   --interactive        Prompt before each action instead of assuming yes. Needs a
                        terminal, so not usable through 'curl | bash'. Only
                        'install' and 'update' assume yes; 'uninstall' always needs
@@ -2333,7 +2206,7 @@ Examples:
   # Preview without changing anything
   $PROG install --dry-run
 
-  # Update the daemon and message-mcp
+  # Update the daemon (message-mcp updates itself)
   $PROG update
 
 Exit codes: 0 ok, 1 error (message + fix printed to stderr),
@@ -2343,21 +2216,24 @@ EOF
 
 subcmd_help() {
   case "$1" in
-    install)  log "install - install sealgate-stdiod and message-mcp, authorize this device, supervise the daemon"
-              log "  and submit the '$SERVER_NAME' server. Idempotent; safe to re-run."
+    install)  log "install - install Node/npx and sealgate-stdiod, authorize this device, supervise the daemon"
+              log "  and submit the '$SERVER_NAME' server (message-mcp's self-updating npm launcher). Idempotent; safe to re-run."
               log "  optional: --sg-backend, --no-open, --install-deps, --yes, --dry-run, --no-skills,"
-              log "            --mcp-tag <tag>, --stdiod-tag <tag>, --from-source (build the daemon instead of downloading it).";;
+              log "            --node-version <ver>, --stdiod-tag <tag>, --from-source (build the daemon instead of downloading it)."
+              log "  MESSAGE_MCP_CHANNEL=stable|demo pins the launcher's channel (default: follows the backend).";;
     mcp-url)  log "mcp-url - print the gateway URL + client snippet. pass --sg-api-key for a ready-to-run snippet. supports --json.";;
-    update)   log "update - bring sealgate-stdiod and message-mcp to their newest releases and restart the daemon."
+    update)   log "update - bring sealgate-stdiod to its newest release and restart the daemon."
               log "  Only replaces a daemon this script installed (~/.local/bin); one from the desktop app"
-              log "  updates with the app. optional: --check (report only, exit 10 if either is outdated), --json,"
-              log "  --stdiod-tag <tag>, --mcp-tag <tag>, --stdiod-release / --stdiod-prerelease, --dry-run.";;
-    status)   log "status - show stdiod daemon + message-mcp status.";;
+              log "  updates with the app. message-mcp updates itself through its launcher."
+              log "  optional: --check (report only, exit 10 if outdated), --json,"
+              log "  --stdiod-tag <tag>, --stdiod-release / --stdiod-prerelease, --dry-run.";;
+    status)   log "status - show stdiod daemon, Node/npx and message-mcp launch status.";;
     doctor)   log "doctor - verify prerequisites and current state (read-only).";;
-    uninstall)log "uninstall - withdraw the server, remove message-mcp, and remove the supervisor unit when nothing"
-              log "  else uses the daemon. pass --yes to skip the prompt; --purge also deletes message-mcp's data.";;
-    tags)     log "tags - list releases sealgate-stdiod and message-mcp can come from, and whether each carries"
-              log "  a binary for this platform. Feed a tag to --stdiod-tag or --mcp-tag.";;
+    uninstall)log "uninstall - withdraw the server, remove a message-mcp binary an older version of this script"
+              log "  installed, and remove the supervisor unit when nothing else uses the daemon."
+              log "  pass --yes to skip the prompt; --purge also deletes message-mcp's data.";;
+    tags)     log "tags - list releases sealgate-stdiod can come from, and whether each carries"
+              log "  a binary for this platform. Feed a tag to --stdiod-tag.";;
     *)        usage;;
   esac
 }
@@ -2377,11 +2253,12 @@ main() {
   ARGS=()
   parse_flags "$@" || { init_colors; subcmd_help "$cmd"; exit 0; }
   init_colors
-  # A daemon we installed to ~/.local/bin (cargo puts it in ~/.cargo/bin) may
-  # not be on the user's PATH yet; every subcommand should still find it.
+  # A binary we installed to ~/.local/bin (node/npx or the daemon; cargo puts
+  # the daemon in ~/.cargo/bin) may not be on the user's PATH yet; every
+  # subcommand should still find it.
   local d
   for d in "$HOME/.local/bin" "$HOME/.cargo/bin"; do
-    if [ -x "$d/sealgate-stdiod" ]; then
+    if [ -x "$d/sealgate-stdiod" ] || [ -x "$d/npx" ]; then
       case ":$PATH:" in *":$d:"*) ;; *) PATH="$d:$PATH";; esac
     fi
   done
@@ -2395,6 +2272,9 @@ main() {
   # then match the daemon channel to whatever backend that settled on.
   resolve_backend
   resolve_stdiod_channel
+  resolve_mcp_channel
+  [ -z "${MESSAGE_MCP_TAG:-}" ] \
+    || warn "MESSAGE_MCP_TAG is ignored: message-mcp updates itself through its launcher, on its channel ($MCP_CHANNEL)"
 
   case "$cmd" in
     install)    cmd_install;;

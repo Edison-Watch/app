@@ -33,22 +33,27 @@
   the plain one-liner can be steered without the scriptblock form.
 
   What it automates:
-    1. Install prerequisites: sealgate-stdiod (prebuilt checksum-verified
-       release exe) and message-mcp (release zip, checksum verified, into
-       the daemon's runtimes folder). Both behind the --install-deps consent
-       gate (on by default for 'install'). No Node: message-mcp is a native
-       exe.
+    1. Install prerequisites: node/npx (official Node.js zip, checksum
+       verified, into the daemon's own runtimes folder where the daemon looks
+       for it on its own) and sealgate-stdiod (prebuilt checksum-verified
+       release exe). Both behind the --install-deps consent gate (on by
+       default for 'install').
     2. Authorize this device to SealGate via the stdiod browser/device flow
        ('sealgate-stdiod login').
     3. Supervise the tunnel daemon ('sealgate-stdiod install' registers a
        per-user Scheduled Task that starts at logon and restarts on failure).
-    4. Submit message-mcp as a tunnel server ('sealgate-stdiod server add
-       messages --command message-mcp', the bare command and no args: the
-       launch the dashboard's marketplace entry names, so a deployment
-       auto-approves it as it does Beeper's; else it waits for an admin).
+    4. Submit message-mcp as a tunnel server through its npm launcher:
+         sealgate-stdiod server add messages --command npx
+           --arg=-y --arg=https://github.com/Edison-Watch/message-mcp/releases/latest/download/message-mcp-npm.tgz
+           --arg=--channel --arg=<stable|demo>
+       the launch the dashboard's marketplace entry names, so a deployment
+       auto-approves it as it does Beeper's (else it waits for an admin). On
+       every start the launcher downloads the newest message-mcp release on
+       that channel, verifies it, caches it and runs it, so this script never
+       downloads or updates message-mcp itself. The channel is 'demo' for a
+       demo backend and 'stable' otherwise; MESSAGE_MCP_CHANNEL overrides it.
     5. Install SealGate's agent skill for the AI agents on this PC
        ('sealgate-stdiod setup install-skills'; skip it with --no-skills).
-       It goes through npx, so without Node it is skipped with a note.
 
   What still needs a human (each one printed with the exact action):
     A. Approve the submitted 'messages' server in the SealGate dashboard, if
@@ -58,18 +63,22 @@
 
   Layout on disk (all per-user, no admin):
     %LOCALAPPDATA%\Programs\sealgate-stdiod\sealgate-stdiod.exe
-    %LOCALAPPDATA%\Programs\sealgate-stdiod\runtimes\message-mcp\message-mcp.exe
-    %LOCALAPPDATA%\Programs\sealgate-stdiod\runtimes\message-mcp\VERSION  (installed version)
+    %LOCALAPPDATA%\Programs\sealgate-stdiod\runtimes\node\   (node, npm, npx)
+    %LOCALAPPDATA%\message-mcp\cache\                         (the launcher's binaries)
     %USERPROFILE%\.config\sealgate-stdiod\                     (sign-in, daemon state)
     %APPDATA%\message-mcp\                                     (message-mcp's own data)
-  The daemon searches <its exe folder>\runtimes\message-mcp for child
-  programs (sealgate-stdiod 0.6.29 and newer), the way it finds npx in
-  runtimes\node, so the registered bare command 'message-mcp' resolves with
-  no PATH change. For the desktop app's daemon (resources\bin) the folder is
-  resources\runtimes\message-mcp. An old SealGate Beeper setup program's
-  uninstaller deletes the whole sealgate-stdiod folder, this one included;
-  Node in runtimes\node has the same exposure, and re-running install puts
-  it back.
+  The daemon resolves npx from '<exe dir>\runtimes\node' by itself, so the
+  Scheduled Task works even before a new shell picks up the PATH change. Both
+  folders are also added to the user PATH for the user's own shells. An old
+  SealGate Beeper setup program's uninstaller deletes the whole
+  sealgate-stdiod folder, Node included; re-running install puts it back.
+
+  Earlier versions of this script put a message-mcp.exe in the daemon's
+  runtimes\message-mcp folder (resources\runtimes\message-mcp for the
+  desktop app) and registered the bare command 'message-mcp'. Such a server
+  keeps working and is left alone; to move it to the self-updating launch,
+  remove the server in the dashboard and re-run install. 'uninstall' still
+  removes that folder.
 
   Compatibility notes: written for Windows PowerShell 5.1, so no ternaries,
   no '??', no -SkipHttpErrorCheck, no $IsWindows without a guard. Native
@@ -143,13 +152,15 @@ $script:STDIOD_REPO = if ($env:STDIOD_REPO) { $env:STDIOD_REPO } else { 'Edison-
 $script:STDIOD_TAG = if ($env:STDIOD_TAG) { $env:STDIOD_TAG } else { '' }
 $script:STDIOD_CHANNEL_SET = [bool]$env:STDIOD_PRERELEASE
 $script:STDIOD_PRERELEASE = ($env:STDIOD_PRERELEASE -eq '1')
-# message-mcp releases: the newest by default, MESSAGE_MCP_TAG / --mcp-tag
-# pins one. MESSAGE_MCP_DOWNLOAD_BASE replaces
-# https://github.com/<repo>/releases/download (the tag folder is appended), so
-# tests can serve a fake release from a local folder or server.
+# The repo whose newest release carries message-mcp's npm launcher
+# (message-mcp-npm.tgz). The launcher picks the message-mcp release itself.
 $script:MESSAGE_MCP_REPO = if ($env:MESSAGE_MCP_REPO) { $env:MESSAGE_MCP_REPO } else { 'Edison-Watch/message-mcp' }
-$script:MESSAGE_MCP_TAG = if ($env:MESSAGE_MCP_TAG) { $env:MESSAGE_MCP_TAG } else { '' }
-$script:MESSAGE_MCP_DOWNLOAD_BASE = if ($env:MESSAGE_MCP_DOWNLOAD_BASE) { $env:MESSAGE_MCP_DOWNLOAD_BASE.TrimEnd('/') } else { '' }
+# The launcher's release channel (stable | demo). Empty: follow the backend
+# (Resolve-McpChannel, once the backend is known).
+$script:MESSAGE_MCP_CHANNEL = if ($env:MESSAGE_MCP_CHANNEL) { $env:MESSAGE_MCP_CHANNEL } else { '' }
+$script:MCP_CHANNEL = 'stable'
+$script:NODE_VERSION = if ($env:NODE_VERSION) { $env:NODE_VERSION } else { '' }
+$script:NODE_VERSION_FALLBACK = 'v24.20.0'
 
 $script:DRY_RUN = $false
 $script:CHECK_ONLY = $false
@@ -173,30 +184,17 @@ $script:STDIOD_CRED_STATE = ''
 
 $script:PROG = 'install-messages.ps1'
 $script:SCRIPT_URL = if ($script:BAKED_SCRIPT_URL) { $script:BAKED_SCRIPT_URL } else { "https://raw.githubusercontent.com/$($script:STDIOD_REPO)/main/crates/stdiod/scripts/install-messages.ps1" }
-# Per-user install roots. NODE_DIR is where the daemon looks for npx on its
-# own (another SealGate install may have put Node there); this script never
-# installs Node, it only finds it for the agent-skill step.
+# Per-user install root. The daemon looks for npx in '<exe dir>\runtimes\node'
+# on its own (see proc.rs, bundled_runtime_dirs), so Node goes there.
 $script:LOCALAPPDATA = if ($env:LOCALAPPDATA) { $env:LOCALAPPDATA } else { Join-Path $HOME 'AppData\Local' }
 $script:INSTALL_DIR = Join-Path $script:LOCALAPPDATA 'Programs\sealgate-stdiod'
 $script:NODE_DIR = Join-Path $script:INSTALL_DIR 'runtimes\node'
 $script:STDIOD_EXE = Join-Path $script:INSTALL_DIR 'sealgate-stdiod.exe'
-# message-mcp lives in the daemon's own runtimes folder, beside Node's
-# (Set-McpPaths picks the folder for the daemon exe actually in use). The
-# daemon searches <exe dir>\runtimes\message-mcp for child programs, as it
-# finds npx in runtimes\node, so no PATH change is needed.
-$script:MCP_DIR = Join-Path $script:INSTALL_DIR 'runtimes\message-mcp'
-$script:MCP_EXE = Join-Path $script:MCP_DIR 'message-mcp.exe'
-$script:MCP_VERSION_FILE = Join-Path $script:MCP_DIR 'VERSION'
-# The command the server is registered with: the bare name. The dashboard
-# auto-approves a device server only when its launch matches the marketplace
-# entry exactly ('message-mcp', no args), so every install registers the
-# same launch, and the daemon resolves it to message-mcp.exe through PATHEXT.
-$script:MCP_COMMAND = 'message-mcp'
-# The first sealgate-stdiod release whose daemon searches runtimes\message-mcp
-# (RUNTIME_SUBDIRS in crates/stdiod/crates/sealgate-stdiod/src/proc.rs). Must
-# be the first release that contains that entry; an older daemon cannot find
-# the bare command.
-$script:MIN_STDIOD_VERSION = '0.6.29'
+# The command the server is registered with. The dashboard auto-approves a
+# device server only when its launch matches the marketplace entry exactly
+# (command npx, args -y <launcher url> --channel <channel>), so every install
+# registers the same launch. The daemon resolves 'npx' to npx.cmd itself.
+$script:MCP_COMMAND = 'npx'
 # Where an earlier, unreleased version of this script put message-mcp (and
 # added to the user PATH); removed on sight.
 $script:OLD_MCP_DIR = Join-Path $script:LOCALAPPDATA 'Programs\sealgate-message-mcp'
@@ -302,7 +300,7 @@ function Require-SupportedPlatform {
     }
 }
 
-# Machine architecture as the release token: x64 or arm64. Reads the OS
+# Machine architecture as the release/Node token: x64 or arm64. Reads the OS
 # architecture (not the process one), so an x64 PowerShell on an ARM64 box
 # still gets the native binaries.
 function Get-Arch {
@@ -347,7 +345,10 @@ function Parse-Flags([string[]]$List) {
             '--sg-api-key' { $script:SG_API_KEY = Get-FlagValue $List $i $a; $n = 2 }
             '--server-name' { $script:SERVER_NAME = Get-FlagValue $List $i $a; $n = 2 }
             '--device-label' { $script:DEVICE_LABEL = Get-FlagValue $List $i $a; $n = 2 }
-            '--mcp-tag' { $script:MESSAGE_MCP_TAG = Get-FlagValue $List $i $a; $n = 2 }
+            # message-mcp is no longer downloaded here: its launcher fetches
+            # the newest release on its channel each time it starts.
+            '--mcp-tag' { Die '--mcp-tag is no longer supported: message-mcp updates itself through its npm launcher, which runs the newest release on its channel' 'drop the flag; to pick the channel set MESSAGE_MCP_CHANNEL=stable or MESSAGE_MCP_CHANNEL=demo' }
+            '--node-version' { $script:NODE_VERSION = Get-FlagValue $List $i $a; $n = 2 }
             '--no-open' { $script:NO_OPEN = $true }
             '--relogin' { $script:RELOGIN = $true }
             '--new-device' { $script:NEW_DEVICE = $true; $script:RELOGIN = $true }
@@ -385,17 +386,7 @@ function Parse-Flags([string[]]$List) {
 # ---------------------------------------------------------------------------
 # HTTP helpers
 # ---------------------------------------------------------------------------
-# A file:// URL (MESSAGE_MCP_DOWNLOAD_BASE pointing at a local folder, for
-# tests) is read from disk: PowerShell 7's Invoke-WebRequest refuses the
-# scheme. Its local path, or '' for any other URL.
-function Get-FileUrlPath([string]$Url) {
-    if ($Url -notmatch '^file:') { return '' }
-    return ([System.Uri]$Url).LocalPath
-}
-
 function Get-Text([string]$Url, [int]$TimeoutSec = 20) {
-    $local = Get-FileUrlPath $Url
-    if ($local) { return [System.IO.File]::ReadAllText($local) }
     $r = Invoke-WebRequest -Uri $Url -UseBasicParsing -TimeoutSec $TimeoutSec
     if ($r.Content -is [byte[]]) { return [System.Text.Encoding]::UTF8.GetString($r.Content) }
     return [string]$r.Content
@@ -404,8 +395,6 @@ function Get-Text([string]$Url, [int]$TimeoutSec = 20) {
 # Download to a file; $false on any failure (the caller decides what it means).
 function Get-File([string]$Url, [string]$Dest, [int]$TimeoutSec = 300) {
     try {
-        $local = Get-FileUrlPath $Url
-        if ($local) { Copy-Item -LiteralPath $local -Destination $Dest -Force -ErrorAction Stop; return (Test-Path $Dest) }
         Invoke-WebRequest -Uri $Url -OutFile $Dest -UseBasicParsing -TimeoutSec $TimeoutSec
         return (Test-Path $Dest)
     } catch {
@@ -487,53 +476,18 @@ function Remove-UserPath([string]$Dir) {
     }
 }
 
-# The PATH a process started by the Scheduled Task gets: the machine PATH,
-# then the user PATH, both read from the registry and expanded. This
-# process's own PATH may be older (a shell started before the change) or
-# changed by hand. Falls back to it when the registry cannot be read.
-function Get-DaemonPathDirs {
-    $dirs = @()
-    try {
-        $m = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SYSTEM\CurrentControlSet\Control\Session Manager\Environment')
-        $u = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment')
-        foreach ($k in @($m, $u)) {
-            if ($null -eq $k) { continue }
-            $raw = [string]$k.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
-            $k.Close()
-            $dirs += @(($raw -split ';') | Where-Object { $_ } | ForEach-Object { [Environment]::ExpandEnvironmentVariables($_) })
-        }
-    } catch {
-        Vlog "registry PATH unreadable ($($_.Exception.Message)); using this process's PATH"
-        $dirs = @()
-    }
-    if ($dirs.Count -eq 0) { $dirs = @(($env:Path -split [System.IO.Path]::PathSeparator) | Where-Object { $_ }) }
-    return , $dirs
-}
+# ---------------------------------------------------------------------------
+# Legacy message-mcp binary
+# ---------------------------------------------------------------------------
+# Earlier versions of this script downloaded message-mcp.exe into the
+# daemon's runtimes folder and registered the bare command 'message-mcp'. The
+# npm launcher replaced that; these helpers only find the folder, for status,
+# the hint install prints, and uninstall.
 
-# The runtimes folders the daemon at $Exe searches, in its order:
-# <exe dir>\runtimes\* then <exe dir>\..\runtimes\*, existing ones only
-# (bundled_runtime_dirs in proc.rs).
-function Get-RuntimeDirsFor([string]$Exe) {
-    $dirs = @()
-    if (-not $Exe) { return , $dirs }
-    $bin = Split-Path -Parent $Exe
-    $bases = @(Join-Path $bin 'runtimes')
-    $res = Split-Path -Parent $bin
-    if ($res) { $bases += (Join-Path $res 'runtimes') }
-    foreach ($b in $bases) {
-        foreach ($sub in @('node', 'uv', 'message-mcp')) {
-            $d = Join-Path $b $sub
-            if (Test-Path -LiteralPath $d -PathType Container) { $dirs += $d }
-        }
-    }
-    return , $dirs
-}
-
-# The message-mcp folder for the daemon at $Exe: <exe dir>\runtimes\
-# message-mcp, or for the desktop app's layout (resources\bin\sealgate-
-# stdiod.exe) resources\runtimes\message-mcp, beside the Node it bundles.
-# Both are folders that daemon searches.
-function Get-McpDirFor([string]$Exe) {
+# The legacy folder for the daemon at $Exe: <exe dir>\runtimes\message-mcp,
+# or for the desktop app's layout (resources\bin\sealgate-stdiod.exe)
+# resources\runtimes\message-mcp.
+function Get-LegacyMcpDirFor([string]$Exe) {
     $bin = Split-Path -Parent $Exe
     if ($Exe -match '(?i)[\\/]resources[\\/]bin[\\/]sealgate-stdiod(\.exe)?$') {
         return (Join-Path (Split-Path -Parent $bin) 'runtimes\message-mcp')
@@ -541,79 +495,27 @@ function Get-McpDirFor([string]$Exe) {
     return (Join-Path $bin 'runtimes\message-mcp')
 }
 
-# The daemon exe message-mcp goes beside. For install ($Registering), the one
-# 'sealgate-stdiod install' is about to register (the one on PATH); otherwise
-# the one the Scheduled Task runs. Falls back to this script's own location.
-function Get-McpHostExe([switch]$Registering) {
-    $exe = ''
-    if ($Registering) {
-        $cmd = Get-Command 'sealgate-stdiod' -ErrorAction SilentlyContinue
-        if ($cmd) { $exe = [string]$cmd.Source }
+# Every legacy folder that exists: beside this script's own daemon exe, the
+# one the Scheduled Task runs, and the one on PATH.
+function Get-LegacyMcpDirs {
+    $exes = @($script:STDIOD_EXE, (Get-StdiodActiveExe))
+    $cmd = Get-Command 'sealgate-stdiod' -ErrorAction SilentlyContinue
+    if ($cmd) { $exes += [string]$cmd.Source }
+    $dirs = @()
+    foreach ($e in $exes) {
+        if (-not $e) { continue }
+        $d = Get-LegacyMcpDirFor $e
+        if ((Test-Path -LiteralPath $d -PathType Container) -and -not ($dirs | Where-Object { $_ -ieq $d })) { $dirs += $d }
     }
-    if (-not $exe) { $exe = Get-StdiodActiveExe }
-    if (-not $exe) { $exe = $script:STDIOD_EXE }
-    return $exe
+    return , $dirs
 }
 
-function Set-McpPaths([string]$Exe) {
-    $script:MCP_HOST_EXE = $Exe
-    $script:MCP_DIR = Get-McpDirFor $Exe
-    $script:MCP_EXE = Join-Path $script:MCP_DIR 'message-mcp.exe'
-    $script:MCP_VERSION_FILE = Join-Path $script:MCP_DIR 'VERSION'
-}
-$script:MCP_HOST_EXE = $script:STDIOD_EXE
-
-# Where the bare command resolves on $Dirs, the way the daemon resolves it
-# (first folder wins, PATHEXT order within a folder); '' when nowhere.
-function Find-McpOnPath([string[]]$Dirs) {
-    $exts = @(if ($env:PATHEXT) { $env:PATHEXT -split ';' } else { '.COM', '.EXE', '.BAT', '.CMD' }) | Where-Object { $_ }
-    foreach ($d in $Dirs) {
-        foreach ($e in $exts) {
-            $f = Join-Path $d "$($script:MCP_COMMAND)$($e.ToLowerInvariant())"
-            if (Test-Path -LiteralPath $f -PathType Leaf) { return $f }
-        }
-    }
-    return ''
-}
-
-# The folders the daemon searches for a child command, in its order: the
-# PATH its task starts with (machine, then user), then its runtimes folders
-# appended (augmented_path in proc.rs: PATH wins).
-function Get-DaemonSearchDirs {
-    # Both return their list as one object (`, $dirs`): assign them before
-    # joining, since @(...) around the call would nest each list whole, and
-    # [string[]] then turns a nested list into one space-joined "folder".
-    $path = Get-DaemonPathDirs
-    $runtimes = Get-RuntimeDirsFor $script:MCP_HOST_EXE
-    return , [string[]](@($path) + @($runtimes))
-}
-
-# One line on what 'message-mcp' runs for the daemon. $false when it is not
-# this script's exe (missing, or shadowed by another one on PATH).
-function Show-McpResolution {
-    $hit = Find-McpOnPath (Get-DaemonSearchDirs)
-    if ($hit -and ($hit -ieq $script:MCP_EXE)) { Ok "'$($script:MCP_COMMAND)' resolves to $hit for the daemon"; return $true }
-    if ($hit) {
-        Warn "'$($script:MCP_COMMAND)' resolves to $hit, which the daemon finds before $($script:MCP_EXE) (PATH comes before its runtimes folder), so it runs that one"
-        Todo "remove or rename $hit, then restart the daemon: sealgate-stdiod restart"
-        return $false
-    }
-    Warn "'$($script:MCP_COMMAND)' is not where the daemon looks ($($script:MCP_DIR))"
-    Todo "run: $($script:RERUN) install"
-    return $false
-}
-
-# $false, with the fix printed, when the daemon predates the runtimes\
-# message-mcp folder (MIN_STDIOD_VERSION) and so cannot find the command.
-function Test-StdiodFindsMcp {
-    $installed = Get-StdiodInstalledVersion
-    if (-not $installed) { return $true }
-    if ((Compare-StdiodVersion $installed $script:MIN_STDIOD_VERSION) -ge 0) { return $true }
-    Warn "sealgate-stdiod $installed does not look in runtimes\message-mcp yet (needs $($script:MIN_STDIOD_VERSION) or newer), so the daemon cannot start message-mcp"
-    $owner = Get-StdiodOwner
-    if (Test-StdiodUpdatable $owner) { Todo "update it once $($script:MIN_STDIOD_VERSION) is released: $($script:RERUN) update" }
-    else { Todo (Get-StdiodUpdateHint $owner) }
-    return $false
+# One line on moving a server registered with the legacy binary to the
+# self-updating launch. Nothing when no legacy folder exists.
+function Show-LegacyMoveHint {
+    $dirs = Get-LegacyMcpDirs
+    if ($dirs.Count -eq 0) { return }
+    Info "a message-mcp binary from an earlier install is still in $($dirs -join ', '); to move '$($script:SERVER_NAME)' to the self-updating launch ($(Get-McpLaunchLine)), remove the server in the dashboard, then re-run: $($script:RERUN) install"
 }
 
 # An earlier, unreleased version of this script put message-mcp in its own
@@ -641,6 +543,86 @@ public static extern System.IntPtr SendMessageTimeout(System.IntPtr hWnd, uint M
     } catch {
         Vlog "WM_SETTINGCHANGE broadcast skipped: $($_.Exception.Message)"
     }
+}
+
+# ---------------------------------------------------------------------------
+# Step 1: prerequisites
+# ---------------------------------------------------------------------------
+# node/npx comes from the official Node.js zip, unpacked into the daemon's own
+# runtimes folder. No installer, no admin, no MSI: the daemon finds it there by
+# itself, and the folder is added to the user PATH for their shells.
+
+# Newest Node.js LTS tag (e.g. v24.20.0) from nodejs.org; '' on failure.
+function Get-LatestNodeLts {
+    try {
+        $list = Invoke-RestMethod -Uri 'https://nodejs.org/dist/index.json' -UseBasicParsing -TimeoutSec 15
+        foreach ($rel in $list) {
+            if ($rel.lts -and ($rel.lts -ne $false)) { return [string]$rel.version }
+        }
+    } catch {
+        Vlog "nodejs.org listing unreachable: $($_.Exception.Message)"
+    }
+    return ''
+}
+
+# Download + verify + unpack the official Node.js build. $false on any
+# recoverable miss so the caller can print the manual step. A checksum
+# MISMATCH is never recoverable and dies on the spot.
+function Install-NodeUserspace {
+    $arch = Get-Arch
+    if (-not $arch) { Info "no official Node.js build for this architecture ($env:PROCESSOR_ARCHITECTURE)"; return $false }
+    $ver = $script:NODE_VERSION
+    if (-not $ver) { $ver = Get-LatestNodeLts }
+    if (-not $ver) { $ver = $script:NODE_VERSION_FALLBACK }
+    $name = "node-$ver-win-$arch"
+    $zip = "$name.zip"
+    $base = "https://nodejs.org/dist/$ver"
+    Step "downloading Node.js $ver (win-$arch, per-user, no admin)"
+    $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("install-messages-node-" + [System.IO.Path]::GetRandomFileName())
+    New-Item -ItemType Directory -Path $tmp -Force | Out-Null
+    try {
+        $zipPath = Join-Path $tmp $zip
+        if (-not (Get-File "$base/$zip" $zipPath)) { Warn "could not download $zip from nodejs.org"; return $false }
+        $sums = ''
+        try { $sums = Get-Text "$base/SHASUMS256.txt" 60 } catch {}
+        if (-not $sums) { Warn "could not download Node's SHASUMS256.txt; refusing the unverified zip"; return $false }
+        $want = Find-ChecksumFor $sums $zip
+        $got = Get-Sha256 $zipPath
+        if (-not $want -or $want -ne $got) {
+            $shown = if ($want) { $want } else { '<absent>' }
+            Die "checksum mismatch for $zip (expected $shown, got $got)" "retry, or install Node yourself from https://nodejs.org and re-run: $($script:RERUN) install"
+        }
+        $extract = Join-Path $tmp 'x'
+        Expand-Archive -Path $zipPath -DestinationPath $extract -Force
+        $inner = Join-Path $extract $name
+        if (-not (Test-Path (Join-Path $inner 'npx.cmd'))) { Warn "unexpected zip layout: $name\npx.cmd missing"; return $false }
+        if (Test-Path $script:NODE_DIR) { Remove-Item $script:NODE_DIR -Recurse -Force }
+        New-Item -ItemType Directory -Path (Split-Path $script:NODE_DIR -Parent) -Force | Out-Null
+        Move-Item -Path $inner -Destination $script:NODE_DIR
+    } finally {
+        Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    Add-UserPath $script:NODE_DIR
+    if (-not (Test-Command 'npx.cmd')) { Warn 'Node unpacked but npx is still not on PATH'; return $false }
+    Ok "installed Node.js $ver -> $($script:NODE_DIR) (node/npm/npx)"
+    return $true
+}
+
+function Ensure-Node {
+    if (Test-Command 'npx.cmd') { return }
+    $fix = "install Node from https://nodejs.org, then re-run: $($script:RERUN) install"
+    if ($script:DRY_RUN) {
+        Info "dep 'npx' missing; would download the official Node.js LTS zip into $($script:NODE_DIR) (per-user, no admin)"
+        return
+    }
+    if (-not $script:INSTALL_DEPS -and -not $script:INTERACTIVE) {
+        Die "'npx' is not installed" "$fix, or re-run with --install-deps to fetch a per-user Node automatically"
+    }
+    if (-not (Confirm-Action "Node (npx) is missing. Download the official Node.js LTS build into $($script:NODE_DIR) now (no admin)?")) {
+        Die "declined; 'npx' not installed" $fix
+    }
+    if (Install-NodeUserspace) { return }
+    Die 'could not install Node (npx)' "$fix, or pin a version with NODE_VERSION=vX.Y.Z (e.g. $($script:NODE_VERSION_FALLBACK)) and re-run"
 }
 
 # ---------------------------------------------------------------------------
@@ -1009,238 +991,10 @@ function Ensure-StdiodBin {
 function Ensure-Deps {
     Step 'Checking prerequisites'
     Require-SupportedPlatform
+    Ensure-Node
     Ensure-StdiodBin
-    # Beside the daemon exe that 'sealgate-stdiod install' registers next,
-    # which may be the one just installed.
-    Set-McpPaths (Get-McpHostExe -Registering)
     Remove-OldMcpLayout
-    Ensure-MessageMcp
-    if (-not $script:DRY_RUN) { $null = Test-StdiodFindsMcp }
-    if ($script:DRY_RUN) { Info 'deps: preview only (nothing was installed)' } else { Ok 'sealgate-stdiod and message-mcp present' }
-}
-
-# ---------------------------------------------------------------------------
-# message-mcp: download the release zip into a fixed folder
-# ---------------------------------------------------------------------------
-# message-mcp's release workflow publishes message-mcp-windows-amd64.zip (the
-# exe at the zip root) and checksums.txt ('<sha256>  <asset>' lines) on each
-# v<version> release. The exe always lands at MCP_EXE, so the command the
-# server was registered with stays valid across updates, and a VERSION file
-# beside it records what is installed.
-$script:MCP_TARGET_TAG = ''
-$script:MCP_TARGET_RESOLVED = $false
-$script:MCP_NO_RELEASE = $false
-$script:MCP_UPGRADED = $false
-$script:MCP_ARCH_NOTED = $false
-
-# Only amd64 is built for Windows. An ARM64 PC runs it under emulation.
-function Get-MessageMcpAsset {
-    $arch = Get-Arch
-    if ($arch -eq 'arm64' -and -not $script:MCP_ARCH_NOTED) {
-        Info 'message-mcp has no ARM64 Windows build; using the amd64 one, which runs under emulation'
-        $script:MCP_ARCH_NOTED = $true
-    }
-    if ($arch -eq 'x64' -or $arch -eq 'arm64') { return 'message-mcp-windows-amd64.zip' }
-    return ''
-}
-
-# v1.2.3 for 1.2.3 or v1.2.3; the release folders are named with the v.
-function ConvertTo-McpTag([string]$Tag) {
-    if ($Tag -match '^\d') { return "v$Tag" }
-    return $Tag
-}
-
-function Get-MessageMcpBase([string]$Tag) {
-    if ($script:MESSAGE_MCP_DOWNLOAD_BASE) { return "$($script:MESSAGE_MCP_DOWNLOAD_BASE)/$Tag" }
-    return "https://github.com/$($script:MESSAGE_MCP_REPO)/releases/download/$Tag"
-}
-
-# Newest message-mcp release tag, or ''. Sets MCP_NO_RELEASE when GitHub
-# answers that the repo has no release at all (a 404 on releases/latest, or
-# the /releases/latest page sending to the release list), so the caller can
-# say that instead of blaming the network.
-function Get-LatestMessageMcpTag {
-    $repo = $script:MESSAGE_MCP_REPO
-    try {
-        $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/$repo/releases/latest" -UseBasicParsing -TimeoutSec 15
-        if ($rel.tag_name) { return [string]$rel.tag_name }
-    } catch {
-        $status = 0
-        try { $status = [int]$_.Exception.Response.StatusCode } catch {}
-        if ($status -eq 404) { $script:MCP_NO_RELEASE = $true; return '' }
-        Vlog "GitHub API unreachable: $($_.Exception.Message)"
-    }
-    # Without the API (proxy, rate limit): /releases/latest redirects to
-    # /releases/tag/<tag>, or to /releases when there is none.
-    try {
-        $req = [System.Net.HttpWebRequest]::Create("https://github.com/$repo/releases/latest")
-        $req.AllowAutoRedirect = $false
-        $req.Timeout = 15000
-        $resp = $req.GetResponse()
-        $loc = [string]$resp.Headers['Location']
-        $resp.Close()
-        if ($loc -match '/releases/tag/(v[0-9][^/?#]*)$') { return $matches[1] }
-        if ($loc -match '/releases/?$') { $script:MCP_NO_RELEASE = $true }
-    } catch {
-        Vlog "message-mcp release redirect probe failed: $($_.Exception.Message)"
-    }
-    return ''
-}
-
-# The pinned --mcp-tag, else the newest release; resolved once per run so the
-# check and the download agree.
-function Resolve-McpTargetTag {
-    if ($script:MCP_TARGET_RESOLVED) { return }
-    $script:MCP_TARGET_TAG = if ($script:MESSAGE_MCP_TAG) { ConvertTo-McpTag $script:MESSAGE_MCP_TAG } else { Get-LatestMessageMcpTag }
-    $script:MCP_TARGET_RESOLVED = $true
-}
-
-# Why no target tag was found, for a Die line.
-function Get-McpNoTagReason {
-    if ($script:MCP_NO_RELEASE) { return "message-mcp has no release yet (https://github.com/$($script:MESSAGE_MCP_REPO)/releases)" }
-    return "could not look up the newest message-mcp release on $($script:MESSAGE_MCP_REPO) (GitHub unreachable?)"
-}
-
-# Installed version ('0.3.0'), or '' when message-mcp is not installed. Read
-# from the VERSION file; an exe without one is asked directly
-# ('message-mcp 0.3.0' on the first line of --version).
-function Get-MessageMcpInstalledVersion {
-    if (-not (Test-Path $script:MCP_EXE)) { return '' }
-    if (Test-Path $script:MCP_VERSION_FILE) {
-        $v = ''
-        try { $v = ([string](Get-Content -Path $script:MCP_VERSION_FILE -Raw -ErrorAction Stop)).Trim() } catch {}
-        if ($v) { return ($v -replace '^v', '') }
-    }
-    $out = Invoke-Native $script:MCP_EXE @('--version')
-    if ($script:LastRc -ne 0 -or -not $out) { return '' }
-    $first = (($out -split "`n")[0].Trim() -split '\s+')
-    if ($first.Count -ge 2) { return ($first[1] -replace '^v', '') }
-    return ''
-}
-
-# Leftovers of earlier updates, as for the daemon exe: an old exe renamed
-# aside while the daemon ran it, or a staged copy from a run cut off.
-function Remove-StaleMcpExes {
-    Get-ChildItem -Path $script:MCP_DIR -Filter 'message-mcp.exe.*-*' -ErrorAction SilentlyContinue |
-        Where-Object { $_.Name -match '^message-mcp\.exe\.(old|new)-' } |
-        ForEach-Object { Remove-Item $_.FullName -Force -ErrorAction SilentlyContinue }
-}
-
-# Download + verify + install message-mcp at MCP_TARGET_TAG. $false on any
-# recoverable miss; a checksum MISMATCH dies on the spot.
-function Install-MessageMcp {
-    $asset = Get-MessageMcpAsset
-    if (-not $asset) { Warn "no message-mcp build for this architecture ($env:PROCESSOR_ARCHITECTURE)"; return $false }
-    Resolve-McpTargetTag
-    $tag = $script:MCP_TARGET_TAG
-    if (-not $tag) { Warn (Get-McpNoTagReason); return $false }
-    $base = Get-MessageMcpBase $tag
-    Step "downloading message-mcp ($tag)"
-    $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("install-messages-mcp-" + [System.IO.Path]::GetRandomFileName())
-    New-Item -ItemType Directory -Path $tmp -Force | Out-Null
-    try {
-        $zip = Join-Path $tmp $asset
-        if (-not (Get-File "$base/$asset" $zip)) { Warn "release $tag has no asset '$asset' (or the download failed)"; return $false }
-        $listing = ''
-        try { $listing = Get-Text "$base/checksums.txt" 60 } catch {}
-        if (-not $listing) { Warn "release $tag has no checksums.txt; refusing the unverified download"; return $false }
-        $want = Find-ChecksumFor $listing $asset
-        $got = Get-Sha256 $zip
-        if (-not $want -or $want -ne $got) {
-            $shown = if ($want) { $want } else { '<absent>' }
-            Die "checksum mismatch for $asset from message-mcp $tag (expected $shown, got $got)" 'the release assets may be corrupt or tampered with; retry, or pin another release with --mcp-tag <tag>'
-        }
-        $extract = Join-Path $tmp 'x'
-        try { Expand-Archive -Path $zip -DestinationPath $extract -Force } catch { Warn "could not unpack ${asset}: $($_.Exception.Message)"; return $false }
-        $exe = Join-Path $extract 'message-mcp.exe'
-        if (-not (Test-Path $exe)) { Warn "unexpected zip layout: message-mcp.exe is not at the root of $asset"; return $false }
-        # Drop the mark-of-the-web so SmartScreen does not block a verified exe.
-        Unblock-File -Path $exe -ErrorAction SilentlyContinue
-        $null = Invoke-Native $exe @('--version')
-        if ($script:LastRc -ne 0) { Warn "downloaded message-mcp.exe does not run on this machine ('--version' failed)"; return $false }
-        New-Item -ItemType Directory -Path $script:MCP_DIR -Force | Out-Null
-        Remove-StaleMcpExes
-        # Same swap as the daemon exe (see Install-StdiodPrebuilt): copy in
-        # under a temporary name, rename the old exe aside (works while the
-        # daemon runs it), rename the new one into place, and put the old one
-        # back if that fails. The folder never lacks a working exe.
-        $rand = [System.IO.Path]::GetRandomFileName()
-        $staged = Join-Path $script:MCP_DIR "message-mcp.exe.new-$rand"
-        try { Copy-Item -Path $exe -Destination $staged -Force -ErrorAction Stop } catch {
-            Remove-Item $staged -Force -ErrorAction SilentlyContinue
-            Warn "could not put the new message-mcp in $($script:MCP_DIR): $($_.Exception.Message)"
-            return $false
-        }
-        $aside = ''
-        if (Test-Path $script:MCP_EXE) {
-            $aside = Join-Path $script:MCP_DIR "message-mcp.exe.old-$rand"
-            try { Rename-Item -Path $script:MCP_EXE -NewName (Split-Path -Leaf $aside) -Force -ErrorAction Stop } catch {
-                Remove-Item $staged -Force -ErrorAction SilentlyContinue
-                Die "cannot replace $($script:MCP_EXE): $($_.Exception.Message)" "stop the daemon first ('sealgate-stdiod uninstall'), then re-run: $($script:RERUN) install"
-            }
-        }
-        try { Rename-Item -Path $staged -NewName (Split-Path -Leaf $script:MCP_EXE) -Force -ErrorAction Stop } catch {
-            $why = $_.Exception.Message
-            if ($aside) { try { Rename-Item -Path $aside -NewName (Split-Path -Leaf $script:MCP_EXE) -Force -ErrorAction Stop } catch { Warn "could not restore the old exe from $aside" } }
-            Remove-Item $staged -Force -ErrorAction SilentlyContinue
-            Warn "could not move the new message-mcp into place: $why"
-            return $false
-        }
-        if ($aside) { Remove-Item $aside -Force -ErrorAction SilentlyContinue }
-        Set-Content -Path $script:MCP_VERSION_FILE -Value (Get-TagVersion $tag) -Encoding ASCII
-    } finally {
-        Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue
-    }
-    Ok "installed message-mcp $tag -> $($script:MCP_EXE) (sha256 verified)"
-    return $true
-}
-
-function Get-McpCurrentLine([string]$Installed, [string]$Want) {
-    if ($Installed -eq $Want) { return "message-mcp $Installed is current" }
-    return "message-mcp $Installed is newer than the newest release ($Want); left as is"
-}
-
-# Install message-mcp when missing (behind the deps consent gate), or bring
-# an installed one up to the target release; never downgrades. The daemon
-# reads its runtimes folders at each spawn, so a new folder needs no restart.
-function Ensure-MessageMcp {
-    if ($script:MCP_HOST_EXE -match '(?i)[\\/]resources[\\/]bin[\\/]sealgate-stdiod(\.exe)?$') {
-        Info "message-mcp goes in the SealGate desktop app's runtimes folder ($($script:MCP_DIR)), where its daemon looks; an app update may replace that folder, so re-run install after one"
-    }
-    $hit = Find-McpOnPath (Get-DaemonPathDirs)
-    if ($hit) {
-        Warn "another '$($script:MCP_COMMAND)' is on PATH ($hit); the daemon finds it before $($script:MCP_EXE)"
-        Todo "remove or rename $hit, then re-run: $($script:RERUN) install"
-    }
-    Ensure-MessageMcpExe
-}
-
-function Ensure-MessageMcpExe {
-    $installed = Get-MessageMcpInstalledVersion
-    if ($installed) {
-        Resolve-McpTargetTag
-        if (-not $script:MCP_TARGET_TAG) { Warn "$(Get-McpNoTagReason); keeping message-mcp $installed"; return }
-        $want = Get-TagVersion $script:MCP_TARGET_TAG
-        if (-not (Test-StdiodNewer $installed $want)) { Ok (Get-McpCurrentLine $installed $want); return }
-        if ($script:DRY_RUN) { Info "would update message-mcp $installed -> $want"; return }
-        Info "updating message-mcp $installed -> $want"
-        if (-not (Install-MessageMcp)) {
-            Die "could not update message-mcp to $($script:MCP_TARGET_TAG) (see the warnings above); $installed is still installed" "retry, or pin a release with --mcp-tag <tag> (list them: $($script:RERUN) tags)"
-        }
-        $script:MCP_UPGRADED = $true
-        return
-    }
-    $asset = Get-MessageMcpAsset
-    if ($script:DRY_RUN) {
-        Info "dep 'message-mcp' missing; would download $asset from the newest release (or --mcp-tag), check it against checksums.txt and unpack message-mcp.exe into $($script:MCP_DIR)"
-        return
-    }
-    $fix = 're-run with --install-deps'
-    if (-not $script:INSTALL_DEPS -and -not $script:INTERACTIVE) { Die "'message-mcp' is not installed" $fix }
-    if (-not (Confirm-Action "message-mcp is missing. Download the release build into $($script:MCP_DIR) now?")) { Die "declined; 'message-mcp' not installed" $fix }
-    if (Install-MessageMcp) { return }
-    if (-not $script:MCP_TARGET_TAG) { Die (Get-McpNoTagReason) "pin a release with --mcp-tag <tag> once one exists, or check connectivity to api.github.com" }
-    Die 'could not install message-mcp (see the warnings above)' "check https://github.com/$($script:MESSAGE_MCP_REPO)/releases for $asset, or pin one with --mcp-tag <tag>"
+    if ($script:DRY_RUN) { Info 'deps: preview only (nothing was installed)' } else { Ok 'npx and sealgate-stdiod present' }
 }
 
 # ---------------------------------------------------------------------------
@@ -1395,14 +1149,33 @@ function Resolve-Backend {
     }
 }
 
+# A demo deployment (demo-dashboard.sealgate.ai, <name>-demo.<domain>): its
+# daemon and message-mcp both come from the demo channel.
+function Test-DemoBackend { return ($script:SG_BACKEND -match '//demo-|//[^/]*-demo\.') }
+
 # Match the daemon channel to the backend unless pinned (see the bash script).
 function Resolve-StdiodChannel {
     if ($script:STDIOD_CHANNEL_SET) { return }
     if ($script:STDIOD_TAG) { return }
-    if ($script:SG_BACKEND -match '//demo-|//[^/]*-demo\.') {
+    if (Test-DemoBackend) {
         $script:STDIOD_PRERELEASE = $true
         Vlog "demo backend ($($script:SG_BACKEND)): taking the daemon from the demo channel"
     }
+}
+
+# The channel message-mcp's launcher runs: MESSAGE_MCP_CHANNEL when set,
+# else 'demo' for a demo backend and 'stable' otherwise. Called once the
+# backend is settled (a saved session included).
+function Resolve-McpChannel {
+    if ($script:MESSAGE_MCP_CHANNEL) {
+        $c = $script:MESSAGE_MCP_CHANNEL.Trim().ToLowerInvariant()
+        if ($c -cne 'stable' -and $c -cne 'demo') {
+            Die "MESSAGE_MCP_CHANNEL must be 'stable' or 'demo', not '$($script:MESSAGE_MCP_CHANNEL)'" 'set it to stable or demo, or remove it to follow the backend'
+        }
+        $script:MCP_CHANNEL = $c
+        return
+    }
+    $script:MCP_CHANNEL = if (Test-DemoBackend) { 'demo' } else { 'stable' }
 }
 
 # The device is signed in to one backend and this run asked for another. Says
@@ -1533,9 +1306,8 @@ function Ensure-StdiodSupervised {
     Ok 'daemon installed and supervised'
     # 'install' recreates the task, but the old process (running from the exe
     # renamed aside) is only reliably gone after 'restart', which ends the task
-    # and waits for it before starting the new exe. The same goes for a
-    # message-mcp child still running the old message-mcp.exe.
-    if ($script:STDIOD_UPGRADED -or $script:MCP_UPGRADED) {
+    # and waits for it before starting the new exe.
+    if ($script:STDIOD_UPGRADED) {
         $rc = Invoke-Live 'sealgate-stdiod' @('restart')
         if ($rc -ne 0) { Warn 'could not restart the daemon onto the new exe; run: sealgate-stdiod restart' }
     }
@@ -1561,11 +1333,24 @@ function Get-StdiodUidSuffix {
     return $uid
 }
 
-# The bare command and no args, exactly the marketplace entry's launch, so
-# a deployment that auto-approves it does so here too. message-mcp's
-# defaults (stdio, every network, its own data dir) are what it should run.
+# The launcher's URL: the npm tarball on the newest message-mcp release.
+# npx installs it from there; the launcher then picks the release to run.
+function Get-McpLauncherUrl { return "https://github.com/$($script:MESSAGE_MCP_REPO)/releases/latest/download/message-mcp-npm.tgz" }
+
+# The args after 'npx', exactly the marketplace entry's launch (-y <url>
+# --channel <channel>), so a deployment that auto-approves it does so here
+# too. message-mcp's defaults (stdio, every network, its own data dir) are
+# what it should run.
+function Get-McpArgs { return @('-y', (Get-McpLauncherUrl), '--channel', $script:MCP_CHANNEL) }
+
+# The launch as one line, for messages.
+function Get-McpLaunchLine { return "$($script:MCP_COMMAND) $((Get-McpArgs) -join ' ')" }
+
 function Get-ServerAddArgs([string]$Name) {
-    return (@(Get-ProfileArgs) + @('server', 'add', $Name, '--display-name', 'Messages', '--command', $script:MCP_COMMAND))
+    # --arg=VALUE form: clap rejects a hyphen-leading value in the space form.
+    $a = @(Get-ProfileArgs) + @('server', 'add', $Name, '--display-name', 'Messages', '--command', $script:MCP_COMMAND)
+    foreach ($v in (Get-McpArgs)) { $a += "--arg=$v" }
+    return $a
 }
 
 function Test-NameTaken([string]$Out) { return ($Out -match '(?i)HTTP 409') }
@@ -1573,7 +1358,7 @@ function Test-AutoApproved([string]$Out) { return ($Out -match '(?i)auto-approve
 
 # One 'server add' for $Name, with one repair: a 409 can be this device's own
 # pending request for the name, left by an earlier run (perhaps with an older
-# command, such as the absolute path an earlier version sent). 'server remove'
+# command, such as the bare 'message-mcp' an earlier version sent). 'server remove'
 # withdraws only this device's pending requests, so when it says it withdrew
 # one, the name is free again and the add is retried once. Returns the output
 # and leaves the exit code in $script:LastRc.
@@ -1593,7 +1378,7 @@ function Submit-One([string]$Name) {
     if ($rc -ne 0 -and (Test-NameTaken $out)) {
         $rm = Invoke-Native 'sealgate-stdiod' (@(Get-ProfileArgs) + @('server', 'remove', $Name))
         if ($rm -match '(?i)withdrew pending request') {
-            Info "withdrew this device's pending request for '$Name' (it may carry an older command); submitting it again with '$($script:MCP_COMMAND)'"
+            Info "withdrew this device's pending request for '$Name' (it may carry an older command); submitting it again with '$(Get-McpLaunchLine)'"
             $out = Invoke-Native 'sealgate-stdiod' (Get-ServerAddArgs $Name)
             $rc = $script:LastRc
             Show-AddOut $out $rc
@@ -1619,15 +1404,20 @@ function Submit-MessagesServer {
     $alt = ''
     if ($suffix) { $alt = "$($script:SERVER_NAME)-$suffix" }
 
+    # An approved server is left as it is, whatever it launches. One an
+    # earlier version registered runs the legacy binary; the hint says how
+    # to move it to the launcher.
     if (Test-ServerRegistered $script:SERVER_NAME) {
         Ok "server '$($script:SERVER_NAME)' is already approved and bound to this device"
         $script:SERVER_STATE = 'approved'
+        Show-LegacyMoveHint
         return
     }
     if ($alt -and (Test-ServerRegistered $alt)) {
         $script:SERVER_NAME = $alt
         Ok "server '$($script:SERVER_NAME)' is already approved and bound to this device"
         $script:SERVER_STATE = 'approved'
+        Show-LegacyMoveHint
         return
     }
 
@@ -1671,11 +1461,11 @@ function Submit-MessagesServer {
     $script:SERVER_NAME = $tried
     if (Test-AutoApproved $out) {
         $script:SERVER_STATE = 'approved'
-        Ok "'$($script:SERVER_NAME)' ($($script:MCP_COMMAND), $($script:MCP_EXE)) is registered; no dashboard approval needed"
+        Ok "'$($script:SERVER_NAME)' ($(Get-McpLaunchLine)) is registered; no dashboard approval needed"
         Info "Messages is wired up. To check the daemon's connection, run 'sealgate-stdiod status'."
     } else {
         $script:SERVER_STATE = 'pending'
-        Ok "submitted '$($script:SERVER_NAME)' ($($script:MCP_COMMAND), $($script:MCP_EXE)) for approval"
+        Ok "submitted '$($script:SERVER_NAME)' ($(Get-McpLaunchLine)) for approval"
         Todo "approve '$($script:SERVER_NAME)' as an admin: $($script:SG_BACKEND)  ->  Servers page (pending requests), or Overview"
         Info "a 'not verified' badge before the first successful spawn is expected and does not block approval"
     }
@@ -1687,7 +1477,7 @@ function Submit-MessagesServer {
 function Write-Result {
     $mcpUrl = "$($script:SG_BACKEND)/mcp"
     if ($script:JSON) {
-        $obj = [ordered]@{ mcp_url = $mcpUrl; server = $script:SERVER_NAME; device_label = $script:DEVICE_LABEL; message_mcp = $script:MCP_EXE; command = $script:MCP_COMMAND }
+        $obj = [ordered]@{ mcp_url = $mcpUrl; server = $script:SERVER_NAME; device_label = $script:DEVICE_LABEL; command = $script:MCP_COMMAND; args = [string[]](Get-McpArgs); channel = $script:MCP_CHANNEL }
         Write-Output (ConvertTo-Json -InputObject $obj -Compress)
         return
     }
@@ -1712,14 +1502,6 @@ function Write-Result {
 function Ensure-AgentSkill {
     Step 'SealGate agent skill'
     if ($script:NO_SKILLS) { Info 'skipped (--no-skills): neither this script nor the daemon installs it'; return }
-    # The skill installs through npx, and message-mcp needs no Node, so this
-    # script does not install it. The daemon also looks in its runtimes
-    # folder, where another SealGate install may have put Node.
-    if (-not (Test-Command 'npx.cmd') -and -not (Test-Command 'npx') -and -not (Test-Path (Join-Path $script:NODE_DIR 'npx.cmd'))) {
-        Info 'skipped: the agent skill installs through npx, and Node is not installed on this PC'
-        Info 'to add it later, install Node from https://nodejs.org, then run: sealgate-stdiod setup install-skills'
-        return
-    }
     switch (Test-StdiodHasSkills) {
         'missing' { Warn 'sealgate-stdiod is not on PATH, so the agent skill was not installed; the daemon installs it when it next starts'; return }
         'old' { Warn "this sealgate-stdiod predates the agent skill, so it was not installed; update it: $($script:RERUN) update"; return }
@@ -1794,10 +1576,10 @@ function Invoke-CmdInstall {
 }
 
 # update: bring sealgate-stdiod to the newest release on its channel (or to
-# --stdiod-tag) and message-mcp to its newest release (or --mcp-tag), then
-# restart the daemon so a running message-mcp moves to the new exe. --check
-# only reports: exit 0 when both are current, 10 when either has an update.
-# --json writes one object to the pipeline either way.
+# --stdiod-tag) and restart it. message-mcp is not this command's: its
+# launcher runs the newest release on its channel each time it starts.
+# --check only reports: exit 0 current, 10 update available. --json writes
+# one object to the pipeline either way.
 function Invoke-CmdUpdate {
     if (-not $script:YES_SET) { $script:ASSUME_YES = $true }
     Require-SupportedPlatform
@@ -1813,14 +1595,7 @@ function Invoke-CmdUpdate {
         Die "could not look up the newest $(Get-StdiodChannelName) release on $($script:STDIOD_REPO)" "check connectivity to api.github.com, or pin one: $($script:RERUN) update --stdiod-tag <tag>"
     }
     $want = Get-TagVersion $script:STDIOD_TARGET_TAG
-    $stdiodUpdate = Test-StdiodNewer $installed $want
-
-    $mcpInstalled = Get-MessageMcpInstalledVersion
-    $mcpShown = if ($mcpInstalled) { $mcpInstalled } else { 'not installed' }
-    Resolve-McpTargetTag
-    $mcpWant = if ($script:MCP_TARGET_TAG) { Get-TagVersion $script:MCP_TARGET_TAG } else { '' }
-    $mcpUpdate = [bool]$mcpWant -and (Test-StdiodNewer $mcpInstalled $mcpWant)
-
+    $current = -not (Test-StdiodNewer $installed $want)
     if ($script:JSON) {
         $obj = [ordered]@{
             stdiod           = [ordered]@{
@@ -1828,74 +1603,43 @@ function Invoke-CmdUpdate {
                 latest           = $want
                 channel          = $(if ($script:STDIOD_PRERELEASE) { 'beta' } else { 'stable' })
                 owner            = $owner
-                update_available = $stdiodUpdate
+                update_available = (-not $current)
             }
+            # message-mcp has nothing to update here: its launcher runs the
+            # newest release on this channel each time it starts.
             message_mcp      = [ordered]@{
-                installed        = $mcpInstalled
-                latest           = $mcpWant
-                path             = $script:MCP_EXE
-                update_available = $mcpUpdate
+                self_updating = $true
+                channel       = $script:MCP_CHANNEL
             }
-            update_available = ($stdiodUpdate -or $mcpUpdate)
+            update_available = (-not $current)
         }
         Write-Output (ConvertTo-Json -InputObject $obj -Compress -Depth 4)
     }
     Step "sealgate-stdiod $shown installed; newest $(Get-StdiodChannelName): $want"
-    if (-not $stdiodUpdate) { Ok (Get-StdiodCurrentLine $installed $want) }
-    if ($mcpWant) {
-        Step "message-mcp $mcpShown; newest release: $mcpWant"
-        if (-not $mcpUpdate) { Ok (Get-McpCurrentLine $mcpInstalled $mcpWant) }
-    } else {
-        Warn "$(Get-McpNoTagReason); message-mcp left as is ($mcpShown)"
-    }
-    if (-not $stdiodUpdate -and -not $mcpUpdate) {
+    Info "message-mcp updates itself: its launcher runs the newest $($script:MCP_CHANNEL) release each time it starts"
+    if ($current) {
+        Ok (Get-StdiodCurrentLine $installed $want)
         # The daemon is not restarted here, but its next start must see the opt-out.
         if (-not $script:CHECK_ONLY) { Save-SkillOptOut }
         return
     }
     if ($script:CHECK_ONLY) {
-        if ($stdiodUpdate) { Warn "update available: sealgate-stdiod $shown -> $want"; Todo (Get-StdiodUpdateHint $owner) }
-        if ($mcpUpdate) { Warn "update available: message-mcp $mcpShown -> $mcpWant"; Todo "run: $($script:RERUN) update" }
+        Warn "update available: sealgate-stdiod $shown -> $want"
+        Todo (Get-StdiodUpdateHint $owner)
         $script:ExitCode = 10
         return
     }
-    $what = @()
-    if ($stdiodUpdate -and (Test-StdiodUpdatable $owner)) { $what += "sealgate-stdiod $shown -> $want" }
-    if ($mcpUpdate) { $what += "message-mcp $mcpShown -> $mcpWant" }
-    if (-not (Confirm-Action "update $($what -join ' and ') and restart the daemon?")) { Die 'aborted' '' }
-    if ($script:DRY_RUN) {
-        if ($stdiodUpdate -and (Test-StdiodUpdatable $owner)) { Info "would download $($script:STDIOD_TARGET_TAG), replace $($script:STDIOD_EXE)" }
-        if ($mcpUpdate) { Info "would download message-mcp $($script:MCP_TARGET_TAG), replace $($script:MCP_EXE)" }
-        Info 'would restart the daemon'
-        return
-    }
-    # A daemon this script does not own is left to its owner, but message-mcp
-    # is always this script's, so its update still goes ahead.
-    $replaced = $false
-    if ($stdiodUpdate) {
-        if (-not (Test-StdiodUpdatable $owner)) {
-            if (-not $mcpUpdate) { Die "this sealgate-stdiod is not one this script updates ($owner), so it is left alone" (Get-StdiodUpdateHint $owner) }
-            Warn "sealgate-stdiod $shown is outdated, but it is not one this script updates ($owner)"
-            Todo (Get-StdiodUpdateHint $owner)
-        } elseif (Install-StdiodPrebuilt) {
-            $replaced = $true
-        } else {
-            Die "could not update sealgate-stdiod to $($script:STDIOD_TARGET_TAG) (see the warnings above); $shown is still installed" "retry, or pin a release with --stdiod-tag <tag> (list them: $($script:RERUN) tags)"
-        }
-    }
-    if ($mcpUpdate) {
-        if (Install-MessageMcp) {
-            $replaced = $true
-        } else {
-            Die "could not update message-mcp to $($script:MCP_TARGET_TAG) (see the warnings above); $mcpShown is still installed" "retry, or pin a release with --mcp-tag <tag> (list them: $($script:RERUN) tags)"
-        }
+    if (-not (Test-StdiodUpdatable $owner)) { Die "this sealgate-stdiod is not one this script updates ($owner), so it is left alone" (Get-StdiodUpdateHint $owner) }
+    if (-not (Confirm-Action "update sealgate-stdiod $shown -> $want and restart the daemon?")) { Die 'aborted' '' }
+    if ($script:DRY_RUN) { Info "would download $($script:STDIOD_TARGET_TAG), replace $($script:STDIOD_EXE) and restart the daemon"; return }
+    if (-not (Install-StdiodPrebuilt)) {
+        Die "could not update sealgate-stdiod to $($script:STDIOD_TARGET_TAG) (see the warnings above); $shown is still installed" "retry, or pin a release with --stdiod-tag <tag> (list them: $($script:RERUN) tags)"
     }
     Save-SkillOptOut
     Remove-OldMcpLayout
-    $null = Test-StdiodFindsMcp
-    if ($replaced -and (Restart-StdiodIfSupervised)) {
+    if (Restart-StdiodIfSupervised) {
         Info "waiting up to $($script:CONNECT_WAIT)s for the daemon to reconnect"
-        if (Wait-StdiodConnected $script:CONNECT_WAIT) { Ok 'daemon reconnected' }
+        if (Wait-StdiodConnected $script:CONNECT_WAIT) { Ok "daemon reconnected on $want" }
         else {
             Warn "the daemon has not reconnected yet (state: $(Get-StdiodStateField 'connection_state'))"
             Todo 'check: sealgate-stdiod status, sealgate-stdiod logs --follow'
@@ -1929,41 +1673,22 @@ function Show-DoctorAgentSkill {
 }
 
 
-# One doctor line on the message-mcp version against the newest release;
-# informational, never fails doctor.
-function Show-DoctorMcpVersion([string]$Installed) {
-    Resolve-McpTargetTag
-    if (-not $script:MCP_TARGET_TAG) { Info "message-mcp ${Installed}: $(Get-McpNoTagReason)"; return }
-    $want = Get-TagVersion $script:MCP_TARGET_TAG
-    if (-not (Test-StdiodNewer $Installed $want)) { Ok (Get-McpCurrentLine $Installed $want) }
-    else {
-        Warn "message-mcp $Installed is outdated: newest release is $want"
-        Todo "run: $($script:RERUN) update"
+# One doctor/status line per legacy message-mcp folder an earlier version of
+# this script left; informational.
+function Show-LegacyMcp {
+    foreach ($d in (Get-LegacyMcpDirs)) {
+        Info "legacy message-mcp binary in $d (an earlier install's; a server registered with the bare 'message-mcp' still runs it; 'uninstall' removes it)"
     }
 }
 
 function Invoke-CmdDoctor {
     Step 'Doctor'
     $allgood = $true
-    if (Test-Command 'sealgate-stdiod') { Ok 'sealgate-stdiod' } else { Warn 'sealgate-stdiod missing'; $allgood = $false }
-    $mcpVersion = Get-MessageMcpInstalledVersion
-    if (Test-Path $script:MCP_EXE) {
-        $out = Invoke-Native $script:MCP_EXE @('--version')
-        if ($script:LastRc -eq 0) {
-            $shownVer = if ($mcpVersion) { $mcpVersion } else { '?' }
-            Ok "message-mcp $shownVer at $($script:MCP_EXE)"
-            Show-DoctorMcpVersion $mcpVersion
-            if (-not (Show-McpResolution)) { $allgood = $false }
-            if (-not (Test-StdiodFindsMcp)) { $allgood = $false }
-        } else {
-            Warn "message-mcp at $($script:MCP_EXE) does not run ('--version' exit $($script:LastRc)): $((($out -split "`n") | Select-Object -First 1))"
-            Todo "reinstall it: $($script:RERUN) update"
-            $allgood = $false
-        }
-    } else {
-        Warn "message-mcp missing ($($script:MCP_EXE))"
-        $allgood = $false
+    foreach ($c in @('npx.cmd', 'sealgate-stdiod')) {
+        if (Test-Command $c) { Ok $c } else { Warn "$c missing"; $allgood = $false }
     }
+    Info "Messages launch: $(Get-McpLaunchLine)"
+    Show-LegacyMcp
     $cred = Get-StdiodCredentialState
     $fix = "$($script:RERUN) install --install-deps"
     switch ($cred) {
@@ -2006,9 +1731,9 @@ function Invoke-CmdDoctor {
     if ($allgood) { Ok 'core checks passed' } else { Die 'some checks failed (see above)' $fix }
 }
 
-# tags: list the releases a daemon exe can be pulled from, and message-mcp's
-# releases, marking which carry an asset for this machine. Rows are DATA
-# (pipeline); headings go to the host.
+# tags: list the releases a daemon exe can be pulled from, marking which carry
+# an asset for this machine. Rows are DATA (pipeline); headings go to the host.
+# message-mcp's releases are its launcher's to pick, so they are not listed.
 function Invoke-CmdTags {
     $pair = Get-StdiodReleaseAsset
     if ($null -eq $pair) { Die "no prebuilt sealgate-stdiod exists for this architecture ($env:PROCESSOR_ARCHITECTURE)" 'build with cargo from a checkout of crates/stdiod instead' }
@@ -2016,47 +1741,29 @@ function Invoke-CmdTags {
     $rels = $null
     try { $rels = Invoke-RestMethod -Uri "https://api.github.com/repos/$($script:STDIOD_REPO)/releases?per_page=100" -UseBasicParsing -TimeoutSec 20 }
     catch { Die 'could not reach the GitHub API' "check connectivity, or browse https://github.com/$($script:STDIOD_REPO)/releases" }
-    Write-Diag ('{0,-24} {1,-11} {2}' -f 'TAG', 'CHANNEL', 'DAEMON')
+    Write-Diag ('{0,-24} {1,-8} {2}' -f 'TAG', 'CHANNEL', 'DAEMON')
     $rows = @($rels | Where-Object { -not $_.draft } | Sort-Object { Get-TagSortKey ([string]$_.tag_name) } -Descending)
     foreach ($r in $rows) {
         $channel = if ($r.prerelease) { 'demo' } else { 'stable' }
         $has = 'no'
         foreach ($a in @($r.assets)) { if ($a.name -eq $pair.Asset) { $has = 'yes'; break } }
-        Write-Output ('{0,-24} {1,-11} {2}' -f [string]$r.tag_name, $channel, $has)
+        Write-Output ('{0,-24} {1,-8} {2}' -f [string]$r.tag_name, $channel, $has)
     }
     Log ''
-    $mcpAsset = Get-MessageMcpAsset
-    Step "Releases on $($script:MESSAGE_MCP_REPO) carrying $mcpAsset"
-    $mrels = $null
-    try { $mrels = Invoke-RestMethod -Uri "https://api.github.com/repos/$($script:MESSAGE_MCP_REPO)/releases?per_page=100" -UseBasicParsing -TimeoutSec 20 }
-    catch { Die 'could not reach the GitHub API' "check connectivity, or browse https://github.com/$($script:MESSAGE_MCP_REPO)/releases" }
-    if ($null -ne $mrels) {
-        $mrows = @($mrels | Where-Object { -not $_.draft } | Sort-Object { Get-TagSortKey ([string]$_.tag_name) } -Descending)
-        if ($mrows.Count -eq 0) {
-            Info 'message-mcp has no release yet'
-        } else {
-            Write-Diag ('{0,-24} {1,-11} {2}' -f 'TAG', 'KIND', 'BINARY')
-            foreach ($r in $mrows) {
-                $has = 'no'
-                foreach ($a in @($r.assets)) { if ($a.name -eq $mcpAsset) { $has = 'yes'; break } }
-                Write-Output ('{0,-24} {1,-11} {2}' -f [string]$r.tag_name, 'message-mcp', $has)
-            }
-        }
-    }
-    Log ''
-    Info "install from one:   $($script:RERUN) install --install-deps --stdiod-tag <tag> --mcp-tag <tag>"
+    Info "install from one:   $($script:RERUN) install --install-deps --stdiod-tag <tag>"
     Info "newest stable:      $($script:RERUN) install --install-deps            (or --release)"
     Info "newest demo build:  $($script:RERUN) install --install-deps --demo     (or --stdiod-prerelease)"
+    Info "message-mcp runs the newest release on its channel ($($script:MCP_CHANNEL)); MESSAGE_MCP_CHANNEL=stable|demo picks another"
 }
 
 function Invoke-CmdStatus {
     if (-not (Test-Command 'sealgate-stdiod')) { Die "required command 'sealgate-stdiod' not found" "run: $($script:RERUN) install" }
     $null = Invoke-Live 'sealgate-stdiod' @('status')
-    $v = Get-MessageMcpInstalledVersion
-    if ($v) { Ok "message-mcp $v at $($script:MCP_EXE)" }
-    elseif (Test-Path $script:MCP_EXE) { Warn "message-mcp at $($script:MCP_EXE) does not report a version" }
-    else { Warn "message-mcp not installed (run: $($script:RERUN) install)" }
-    if (Test-Path $script:MCP_EXE) { $null = Show-McpResolution }
+    $npx = Get-Command 'npx.cmd' -ErrorAction SilentlyContinue
+    if ($npx) { Ok "npx: $($npx.Source)" }
+    else { Warn "npx not found; the Messages launch needs Node (run: $($script:RERUN) install)" }
+    Info "Messages launch: $(Get-McpLaunchLine)"
+    Show-LegacyMcp
 }
 
 # This script's install record in stdiod (see 'install --installer'):
@@ -2102,29 +1809,42 @@ function Get-OtherServers {
     return $result
 }
 
-# Delete MCP_DIR. A running message-mcp (the daemon still serving it) locks
-# the exe, so on failure the daemon is restarted once, which ends its child,
-# and the delete retried.
-function Remove-MessageMcpFiles([bool]$ServiceRuns) {
-    if (-not (Test-Path $script:MCP_DIR)) { Info "message-mcp is not installed at $($script:MCP_DIR)"; return $true }
-    if ($script:DRY_RUN) { Info "would remove $($script:MCP_DIR)"; return $true }
-    try { Remove-Item -Path $script:MCP_DIR -Recurse -Force -ErrorAction Stop; Ok "removed $($script:MCP_DIR)"; return $true } catch {
-        Vlog "first delete failed: $($_.Exception.Message)"
-    }
-    if ($ServiceRuns -and (Test-Command 'sealgate-stdiod')) {
-        $null = Invoke-Native 'sealgate-stdiod' @('restart')
-        Start-Sleep -Seconds 2
-        try { Remove-Item -Path $script:MCP_DIR -Recurse -Force -ErrorAction Stop; Ok "removed $($script:MCP_DIR)"; return $true } catch {
-            Vlog "second delete failed: $($_.Exception.Message)"
+# Delete the legacy message-mcp folders $Dirs (Get-LegacyMcpDirs, read
+# before the daemon's task goes, since it names one of them). A running
+# message-mcp (the daemon still serving it) locks the exe, so on failure the
+# daemon is restarted once, which ends its child, and the delete retried.
+function Remove-LegacyMcpFiles([string[]]$Dirs, [bool]$ServiceRuns) {
+    $dirs = @($Dirs | Where-Object { $_ })
+    if ($dirs.Count -eq 0) { Vlog 'no legacy message-mcp folder to remove'; return $true }
+    $allOk = $true
+    $restarted = $false
+    foreach ($d in $dirs) {
+        if ($script:DRY_RUN) { Info "would remove $d"; continue }
+        try { Remove-Item -Path $d -Recurse -Force -ErrorAction Stop; Ok "removed $d"; continue } catch {
+            Vlog "first delete failed: $($_.Exception.Message)"
         }
+        if ($ServiceRuns -and -not $restarted -and (Test-Command 'sealgate-stdiod')) {
+            $null = Invoke-Native 'sealgate-stdiod' @('restart')
+            $restarted = $true
+            Start-Sleep -Seconds 2
+            try { Remove-Item -Path $d -Recurse -Force -ErrorAction Stop; Ok "removed $d"; continue } catch {
+                Vlog "second delete failed: $($_.Exception.Message)"
+            }
+        }
+        Warn "could not remove $d (message-mcp may still be running)"
+        Todo "close it (Task Manager > message-mcp.exe), then delete $d"
+        $allOk = $false
     }
-    Warn "could not remove $($script:MCP_DIR) (message-mcp may still be running)"
-    Todo "close it (Task Manager > message-mcp.exe), then delete $($script:MCP_DIR)"
-    return $false
+    return $allOk
 }
 
 function Invoke-CmdUninstall {
-    if (-not (Confirm-Action "withdraw the '$($script:SERVER_NAME)' request/server and remove message-mcp from $($script:MCP_DIR) (the stdiod Scheduled Task stays while another server or SealGate install uses it)?")) { Die 'aborted' '' }
+    # The legacy binary's folders, found while the task that names one of
+    # them still exists.
+    $legacy = Get-LegacyMcpDirs
+    $what = "withdraw the '$($script:SERVER_NAME)' request/server"
+    if ($legacy.Count) { $what += ", remove the message-mcp binary an earlier install left in $($legacy -join ', ')" }
+    if (-not (Confirm-Action "$what (the stdiod Scheduled Task stays while another server or SealGate install uses it)?")) { Die 'aborted' '' }
     # Asked before anything changes, so a 'no' leaves everything in place.
     if ($script:PURGE -and -not (Confirm-Action "also delete message-mcp's data in $($script:MCP_DATA_DIR) (linked accounts and stored messages; linking again needs a new QR code or sign-in)?")) {
         Die 'aborted; nothing was removed' 'drop --purge to keep the data'
@@ -2184,7 +1904,7 @@ function Invoke-CmdUninstall {
         Warn 'sealgate-stdiod is not on PATH, so no server was withdrawn and no daemon stopped'
         Todo "if it is installed elsewhere, run '<path>\sealgate-stdiod.exe server remove $($script:SERVER_NAME)'"
     }
-    $null = Remove-MessageMcpFiles (-not $serviceGone)
+    $null = Remove-LegacyMcpFiles $legacy (-not $serviceGone)
     Remove-OldMcpLayout
     if ($script:PURGE) {
         if (-not (Test-Path $script:MCP_DATA_DIR)) {
@@ -2213,11 +1933,17 @@ function Show-Usage {
     Log @"
 $p - wire message-mcp (Messages, local) into the SealGate MCP gateway (Windows)
 
-Installs message-mcp and the sealgate-stdiod tunnel daemon, signs this PC in to
+Installs Node (npx) and the sealgate-stdiod tunnel daemon, signs this PC in to
 SealGate and registers message-mcp as a server, so an AI agent can read and
 reply to WhatsApp, Telegram, Google Messages, Messenger, Instagram, LinkedIn,
 X DMs and LINE from this PC. Same commands and flags as install-messages.sh
 (macOS/Linux).
+
+The server runs message-mcp through its npm launcher:
+  npx -y $(Get-McpLauncherUrl) --channel <stable|demo>
+which downloads, verifies, caches and updates message-mcp each time it starts.
+The channel is demo for a demo backend and stable otherwise
+(MESSAGE_MCP_CHANNEL=stable|demo overrides it).
 
 Usage (from PowerShell):
   irm $($script:SCRIPT_URL) | iex
@@ -2228,15 +1954,16 @@ Usage (from PowerShell):
 Commands:
   install     Deps, device auth, supervise daemon, register the message-mcp server.
               Re-running it also updates what this script installed.
-  update      Update sealgate-stdiod (newest on its channel) and message-mcp (newest
-              release), then restart the daemon (--check: report only; exit 10 when
-              either has an update)
+  update      Update sealgate-stdiod (newest on its channel), then restart the daemon
+              (--check: report only; exit 10 when it has an update). message-mcp
+              updates itself through its launcher.
   doctor      Check prerequisites and current state, including versions (read-only)
-  status      Show the stdiod daemon status and the installed message-mcp
-  tags        List releases sealgate-stdiod and message-mcp can be pulled from
+  status      Show the stdiod daemon status, npx, and the Messages launch
+  tags        List releases sealgate-stdiod can be pulled from
   mcp-url     Print the SealGate MCP URL and client snippet
-  uninstall   Withdraw the server, remove message-mcp, and remove the Scheduled Task
-              unless another server or SealGate install still uses it
+  uninstall   Withdraw the server, remove a message-mcp binary an earlier install left,
+              and remove the Scheduled Task unless another server or SealGate install
+              still uses it
 
 Common flags (also settable as UPPER_SNAKE env vars, which is how the plain
 one-liner takes options):
@@ -2244,32 +1971,35 @@ one-liner takes options):
   --sg-profile NAME    stdiod profile for this backend's sign-in (SG_PROFILE). By
                        default the backend's own: release, beeper, demo, local.
   --demo               Shortcut for --sg-backend https://demo-dashboard.sealgate.ai (main deploy).
-                       Also selects the DEMO daemon build (newest v*-beta.N).
+                       Also selects the DEMO daemon build (newest v*-beta.N) and
+                       message-mcp's demo channel.
   --release            Shortcut for --sg-backend https://dashboard.sealgate.ai (the default).
-                       Also selects the STABLE daemon build.
+                       Also selects the STABLE daemon build and message-mcp channel.
   --local              Shortcut for --sg-backend http://127.0.0.1:3001, a backend run from
                        a checkout of the product repo; the device login then opens the
                        approval page on that local dashboard.
   --sg-api-key KEY     SealGate API key for the client snippet only (SG_API_KEY)
   --server-name NAME   Tunnel server name, and the gateway tool prefix (SERVER_NAME, default messages)
   --device-label TEXT  Label for this script's own output only (DEVICE_LABEL, default this PC's name)
-  --mcp-tag TAG        Pin the message-mcp release, e.g. v0.3.0 (MESSAGE_MCP_TAG, default: newest).
-                       MESSAGE_MCP_REPO overrides the repo (default $($script:MESSAGE_MCP_REPO));
-                       MESSAGE_MCP_DOWNLOAD_BASE replaces its releases/download URL (tests).
+  MESSAGE_MCP_CHANNEL  (env only) stable or demo: the channel message-mcp's launcher
+                       runs (default: demo for a demo backend, else stable).
+                       MESSAGE_MCP_REPO overrides the launcher's repo (default
+                       $($script:MESSAGE_MCP_REPO)).
   --no-skills          Do not install SealGate's agent skill (sealgate-gateway) for the AI agents
                        on this PC, and keep the daemon from installing it (SEALGATE_SKIP_SKILLS=1
                        does the same; 'update' records it too). Without it, the daemon runs
                        'npx skills@<pinned> add Edison-Watch/sealgate-mcp', which sends skills.sh
                        its anonymous install telemetry unless DISABLE_TELEMETRY or DO_NOT_TRACK is set.
-                       Needs Node (npx); without it the step is skipped with a note.
   --no-open            Headless device auth: print the approval URL, do not open a browser
   --relogin            Force a fresh device authorization even if already authorized
   --new-device         Register as a NEW device instead of re-binding this machine's record. Implies --relogin.
   --no-install-deps    Do not install missing deps; print the manual step instead.
   --interactive        Prompt before each action instead of assuming yes. Needs a terminal.
-  --install-deps       On by default. Auto-install missing deps: sealgate-stdiod (prebuilt
-                       release exe) and message-mcp (release zip), both sha256 verified,
-                       per-user, no admin.
+  --install-deps       On by default. Auto-install missing deps: node/npx (official
+                       Node.js zip into %LOCALAPPDATA%\Programs\sealgate-stdiod\runtimes\node,
+                       no admin) and sealgate-stdiod (prebuilt release exe), both sha256
+                       verified, per-user.
+  --node-version VER   Pin the Node.js build, e.g. v24.20.0 (NODE_VERSION, default: newest LTS)
   --stdiod-tag TAG     Pin the release the sealgate-stdiod exe comes from (STDIOD_TAG;
                        STDIOD_REPO overrides the repo, default $($script:STDIOD_REPO))
   --stdiod-prerelease  Force the DEMO daemon channel (STDIOD_PRERELEASE=1)
@@ -2290,7 +2020,7 @@ Examples:
   # Preview without changing anything
   & ([scriptblock]::Create((irm $($script:SCRIPT_URL)))) install --dry-run
 
-  # Update the daemon and message-mcp
+  # Update the daemon
   & ([scriptblock]::Create((irm $($script:SCRIPT_URL)))) update
 
 Exit codes: 0 ok, 1 error (message + fix printed), 10 'update --check' found an update.
@@ -2299,13 +2029,13 @@ Exit codes: 0 ok, 1 error (message + fix printed), 10 'update --check' found an 
 
 function Show-SubcommandHelp([string]$Cmd) {
     switch ($Cmd) {
-        'install' { Log 'install - install sealgate-stdiod and message-mcp, sign this PC in, supervise the daemon and register the message-mcp server. Idempotent; safe to re-run.'; Log '  optional: --sg-backend, --no-open, --install-deps, --yes, --dry-run, --no-skills, --server-name, --mcp-tag <tag>, --stdiod-tag <tag>' }
+        'install' { Log "install - install Node (npx) and sealgate-stdiod, sign this PC in, supervise the daemon and register the message-mcp server ($($script:MCP_COMMAND) -y $(Get-McpLauncherUrl) --channel <stable|demo>). Idempotent; safe to re-run."; Log '  optional: --sg-backend, --no-open, --install-deps, --yes, --dry-run, --no-skills, --server-name, --node-version <ver>, --stdiod-tag <tag>; env MESSAGE_MCP_CHANNEL=stable|demo' }
         'mcp-url' { Log 'mcp-url - print the gateway URL + client snippet. pass --sg-api-key for a ready-to-run snippet. supports --json.' }
-        'update' { Log 'update - bring sealgate-stdiod to the newest release on its channel and message-mcp to its newest release, then restart the daemon. Never downgrades. Only replaces a daemon exe this script (or the setup program) installed; one from the desktop app updates with the app.'; Log '  optional: --check (report only, exit 10 if either is outdated), --json, --stdiod-tag <tag>, --mcp-tag <tag>, --stdiod-release / --stdiod-prerelease, --dry-run' }
-        'status' { Log 'status - show the stdiod daemon status and the installed message-mcp.' }
+        'update' { Log 'update - bring sealgate-stdiod to the newest release on its channel, then restart the daemon. Never downgrades. Only replaces a daemon exe this script (or the setup program) installed; one from the desktop app updates with the app. message-mcp updates itself through its launcher.'; Log '  optional: --check (report only, exit 10 if outdated), --json, --stdiod-tag <tag>, --stdiod-release / --stdiod-prerelease, --dry-run' }
+        'status' { Log 'status - show the stdiod daemon status, npx, the Messages launch and any legacy message-mcp binary.' }
         'doctor' { Log 'doctor - verify prerequisites and current state (read-only).' }
-        'uninstall' { Log "uninstall - withdraw the server, remove message-mcp, and remove the Scheduled Task unless another server or SealGate install uses it. pass --yes to skip the prompt; --purge also deletes message-mcp's data (linked accounts)." }
-        'tags' { Log 'tags - list releases sealgate-stdiod and message-mcp can come from, and whether each carries a build for this machine. Feed a tag to --stdiod-tag or --mcp-tag.' }
+        'uninstall' { Log "uninstall - withdraw the server, remove a message-mcp binary an earlier install left, and remove the Scheduled Task unless another server or SealGate install uses it. pass --yes to skip the prompt; --purge also deletes message-mcp's data (linked accounts)." }
+        'tags' { Log 'tags - list releases sealgate-stdiod can come from, and whether each carries a build for this machine. Feed a tag to --stdiod-tag.' }
         default { Show-Usage }
     }
 }
@@ -2330,11 +2060,10 @@ function Invoke-Main([string[]]$Argv) {
     # An exe this script installed may not be on the user's PATH yet.
     if ((Test-Path $script:STDIOD_EXE) -and -not (Test-Command 'sealgate-stdiod')) { $env:Path = "$($script:INSTALL_DIR);$env:Path" }
     if ((Test-Path (Join-Path $script:NODE_DIR 'npx.cmd')) -and -not (Test-Command 'npx.cmd')) { $env:Path = "$($script:NODE_DIR);$env:Path" }
-    # message-mcp's folder follows the daemon exe in use (Set-McpPaths).
-    Set-McpPaths (Get-McpHostExe)
     if ($script:POSITIONAL.Count -gt 0) { Die "unexpected argument: $($script:POSITIONAL[0])" "run '$($script:PROG) --help' for usage" }
     Resolve-Backend
     Resolve-StdiodChannel
+    Resolve-McpChannel
     switch ($cmd) {
         'install' { Invoke-CmdInstall }
         'update' { Invoke-CmdUpdate }

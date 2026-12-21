@@ -6,8 +6,8 @@ permissions:
 # Runs crates/stdiod/scripts/install-messages.ps1 on a real Windows runner under
 # both Windows PowerShell 5.1 (what every Windows 10/11 ships) and PowerShell 7.
 # The checks live in test-install-messages-windows.ps1: static analysis, the
-# CLI surface, a full --dry-run, message-mcp from a fake release (checksum
-# refusals included), a real download + verification of the daemon exe, the
+# CLI surface, a full --dry-run, the exact npx launcher launch it submits, a
+# real download of Node and of the daemon exe (both checksum verified), the
 # Scheduled Task with a stub credential, and an uninstall that keeps a daemon
 # another install still uses. The device login needs a human, so it is out of
 # reach here by design.
