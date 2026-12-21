@@ -628,7 +628,9 @@ function Get-TaskPathDirs {
         $p = [Environment]::GetEnvironmentVariable('Path', $scope)
         if ($p) { $dirs += ($p -split ';') }
     }
-    return , [string[]]$dirs
+    # Unrolled on purpose: callers collect it with @(), which would otherwise
+    # hold the whole array as one element.
+    return $dirs
 }
 function Find-TaskVisibleNpx {
     $dirs = @(Get-TaskPathDirs) + @($script:NODE_DIR)
@@ -646,7 +648,7 @@ function Ensure-Node {
     if (Test-Command 'npx.cmd') {
         if (Find-TaskVisibleNpx) { return }
         $here = (Get-Command 'npx.cmd' -ErrorAction SilentlyContinue | Select-Object -First 1).Source
-        Info "npx at $here is only on this session's PATH, not the machine or user PATH the daemon's task starts with; the daemon needs a Node of its own in $($script:NODE_DIR)"
+        Info "npx at $here is only on this session's PATH, not the one the daemon's Scheduled Task starts with (the machine and user settings); the daemon needs a Node of its own in $($script:NODE_DIR)"
     }
     $fix = "install Node from https://nodejs.org, then re-run: $($script:RERUN) install"
     if ($script:DRY_RUN) {

@@ -491,6 +491,27 @@ try {
             Assert ($text -match "is only on this session's PATH") $text
             Assert ($text -match "would download the official Node\.js LTS zip") $text
         }
+        if ($onWindows) {
+            Check 'Node: the task PATH comes back as one entry per directory' {
+                $dirs = @(Get-TaskPathDirs)
+                $machine = @(([Environment]::GetEnvironmentVariable('Path', 'Machine')) -split ';')
+                Assert ($dirs.Count -ge $machine.Count) "got $($dirs.Count) entries for $($machine.Count) machine PATH entries"
+                foreach ($d in $dirs) { Assert ($d -is [string]) "an entry is a $($d.GetType().FullName), not a string" }
+            }
+        }
+        Check 'Node: an npx.cmd on the machine or user PATH is one the task can run' {
+            # Two PATH entries, Node in the second: every entry must be searched.
+            $base = Join-Path ([System.IO.Path]::GetTempPath()) ("mm-taskpath-" + [guid]::NewGuid())
+            $a = Join-Path $base 'a'; $b = Join-Path $base 'b'
+            New-Item -ItemType Directory -Path $a, $b | Out-Null
+            Set-Content -Path (Join-Path $b 'npx.cmd') -Value '@echo off'
+            $script:taskDirs = @($a, $b)
+            $savedPathDirs = ${function:Get-TaskPathDirs}
+            ${function:Get-TaskPathDirs} = { return $script:taskDirs }
+            try { $found = Find-TaskVisibleNpx }
+            finally { ${function:Get-TaskPathDirs} = $savedPathDirs; Remove-Item -Recurse -Force $base }
+            Assert ($found -eq (Join-Path $b 'npx.cmd')) "found=$found"
+        }
         Check 'Node: an npx.cmd in runtimes\node is one the task can run' {
             $savedDir = $script:NODE_DIR
             $script:NODE_DIR = Join-Path ([System.IO.Path]::GetTempPath()) ("mm-node-" + [guid]::NewGuid())
@@ -499,7 +520,7 @@ try {
             # The machine/user PATH is emptied so a runner's own Node cannot
             # answer first: only runtimes\node is left to find it in.
             $savedPathDirs = ${function:Get-TaskPathDirs}
-            ${function:Get-TaskPathDirs} = { return , [string[]]@() }
+            ${function:Get-TaskPathDirs} = { return @() }
             $want = Join-Path $script:NODE_DIR 'npx.cmd'
             try {
                 $found = Find-TaskVisibleNpx
