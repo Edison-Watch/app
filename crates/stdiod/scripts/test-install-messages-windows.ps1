@@ -397,6 +397,87 @@ $legacyHome = New-TestDir
 try {
     ${function:Get-ProfileArgs} = { return @() }
 
+    # Where the daemon can be: the Scheduled Task's exe, PATH, the install
+    # records, the desktop app's folder, this script's own. Each check builds
+    # its own folders; nothing real is consulted (the task is stubbed, PATH
+    # holds no sealgate-stdiod here, SEALGATE_APP_PATHS replaces the registry).
+    function Test-FindStdiod([scriptblock]$Arrange) {
+        $base = New-TestDir
+        $saved = @{ Sup = ${function:Get-StdiodSupervisedExe}; Home = $script:HOME_DIR; Exe = $script:STDIOD_EXE; Apps = $env:SEALGATE_APP_PATHS }
+        $script:supervisedExe = ''
+        ${function:Get-StdiodSupervisedExe} = { return $script:supervisedExe }
+        $script:HOME_DIR = Join-Path $base 'home'
+        $script:STDIOD_EXE = Join-Path $base 'own\sealgate-stdiod.exe'
+        $env:SEALGATE_APP_PATHS = Join-Path $base 'SealGate'
+        try { return (& $Arrange $base) }
+        finally {
+            ${function:Get-StdiodSupervisedExe} = $saved.Sup; $script:HOME_DIR = $saved.Home; $script:STDIOD_EXE = $saved.Exe
+            if ($null -eq $saved.Apps) { Remove-Item Env:SEALGATE_APP_PATHS -ErrorAction SilentlyContinue } else { $env:SEALGATE_APP_PATHS = $saved.Apps }
+            Remove-Item -Recurse -Force $base -ErrorAction SilentlyContinue
+        }
+    }
+    function New-Exe([string]$Path) { New-Item -ItemType Directory -Force -Path (Split-Path -Parent $Path) | Out-Null; Set-Content -Path $Path -Value 'x'; return $Path }
+    if (-not (Get-Command 'sealgate-stdiod' -ErrorAction SilentlyContinue)) {
+        Check 'daemon lookup: the desktop app''s exe, with no task and nothing on PATH' {
+            $r = Test-FindStdiod { param($b) $w = New-Exe (Join-Path $b 'SealGate\resources\bin\sealgate-stdiod.exe'); @{ Want = $w; Got = (Find-Stdiod) } }
+            Assert ($r.Got -eq $r.Want) "got=$($r.Got) want=$($r.Want)"
+        }
+        Check 'daemon lookup: an exe named only by an install record' {
+            $r = Test-FindStdiod {
+                param($b)
+                $w = New-Exe (Join-Path $b 'elsewhere\sealgate-stdiod.exe')
+                $inst = Join-Path $script:HOME_DIR '.config\sealgate-stdiod\installs'
+                New-Item -ItemType Directory -Force -Path $inst | Out-Null
+                Set-Content -Path (Join-Path $inst 'desktop.json') -Value (@{ id = 'desktop'; bin = $w } | ConvertTo-Json)
+                @{ Want = $w; Got = (Find-Stdiod) }
+            }
+            Assert ($r.Got -eq $r.Want) "got=$($r.Got) want=$($r.Want)"
+        }
+        Check 'daemon lookup: the Scheduled Task''s exe comes before the app''s and this script''s' {
+            $r = Test-FindStdiod {
+                param($b)
+                New-Exe (Join-Path $b 'SealGate\resources\bin\sealgate-stdiod.exe') | Out-Null
+                New-Exe $script:STDIOD_EXE | Out-Null
+                $script:supervisedExe = '"' + (New-Exe (Join-Path $b 'task\sealgate-stdiod.exe')) + '"'
+                @{ Want = $script:supervisedExe.Trim('"'); Got = (Find-Stdiod) }
+            }
+            Assert ($r.Got -eq $r.Want) "got=$($r.Got) want=$($r.Want)"
+        }
+        Check 'daemon lookup: this script''s own exe when nothing else is there' {
+            $r = Test-FindStdiod { param($b) $w = New-Exe $script:STDIOD_EXE; @{ Want = $w; Got = (Find-Stdiod) } }
+            Assert ($r.Got -eq $r.Want) "got=$($r.Got) want=$($r.Want)"
+        }
+        Check 'daemon lookup: none anywhere is empty, and PATH is left alone' {
+            $before = $env:Path
+            $r = Test-FindStdiod { param($b) Use-FoundStdiod; Find-Stdiod }
+            Assert (-not $r) "found $r"
+            Assert ($env:Path -eq $before) 'PATH changed'
+        }
+        Check 'daemon lookup: the one found goes first on PATH' {
+            $before = $env:Path
+            try {
+                $dir = Test-FindStdiod { param($b) $w = New-Exe (Join-Path $b 'SealGate\resources\bin\sealgate-stdiod.exe'); Use-FoundStdiod; Split-Path -Parent $w }
+                Assert ($env:Path.StartsWith("$dir;")) "PATH starts: $($env:Path.Substring(0, [Math]::Min(120, $env:Path.Length)))"
+            } finally { $env:Path = $before }
+        }
+    }
+    Check 'an API-key sign-in (the desktop app''s) counts as signed in' {
+        $base = New-TestDir
+        $savedCfg = ${function:Get-StdiodConfigPath}
+        $script:cfgFile = Join-Path $base 'config.toml'
+        ${function:Get-StdiodConfigPath} = { return $script:cfgFile }
+        try {
+            Set-Content -Path $script:cfgFile -Value "backend_url = `"https://sg.example`"`napi_key = `"x`""
+            $apiKey = Test-StdiodLoggedIn
+            Set-Content -Path $script:cfgFile -Value "backend_url = `"https://sg.example`"`nclient_access_token = `"x`""
+            $browser = Test-StdiodLoggedIn
+            Set-Content -Path $script:cfgFile -Value "backend_url = `"https://sg.example`""
+            $none = Test-StdiodLoggedIn
+        } finally { ${function:Get-StdiodConfigPath} = $savedCfg; Remove-Item -Recurse -Force $base }
+        Assert $apiKey 'api_key not counted'
+        Assert $browser 'client_access_token not counted'
+        Assert (-not $none) 'a config with no credential counted'
+    }
     Check 'server add argv on a stable backend: npx and the launcher, channel stable' {
         Use-Channel 'https://dashboard.sealgate.ai'
         $a = @(Get-ServerAddArgs 'messages')

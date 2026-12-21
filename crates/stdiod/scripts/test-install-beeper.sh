@@ -12,6 +12,9 @@ SCRIPT="${1:-$(cd "$(dirname "$0")" && pwd)/install-beeper.sh}"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 FAILURES=0
+# A SealGate.app installed on this machine must not take part: the script
+# looks in /Applications and asks Spotlight. Tests that want an app set their own.
+export SEALGATE_APP_PATHS=""
 
 check() {
   local name="$1"; shift
@@ -182,6 +185,23 @@ out="$(HOME="$DESK_HOME" XDG_CONFIG_HOME="$DESK_HOME/.config" NO_COLOR=1 \
 check "update finds the desktop app's daemon through its unit, off PATH" grep -q '"owner":"desktop"' <<<"$out"
 check "and reports it outdated with the desktop app's hint (exit 10)" \
   bash -c '[ "$1" -eq 10 ] && grep -q "action: update the SealGate desktop app" <<<"$2"' _ "$rc" "$out"
+
+# No unit at all, and nothing on PATH: the desktop app's daemon is still found
+# where the app keeps it (inside SealGate.app; its stable copy on Linux).
+APP_HOME="$TMP/app-home"
+if [ "$(uname -s)" = Darwin ]; then
+  app_bin="$APP_HOME/Apps/SealGate.app/Contents/Resources/bin/sealgate-stdiod"
+else
+  app_bin="$APP_HOME/.local/share/sealgate/bin/sealgate-stdiod"
+fi
+mkdir -p "$(dirname "$app_bin")" "$APP_HOME/.config"
+printf '#!/bin/sh\ncase "$1" in --version) echo "sealgate-stdiod 0.6.20";; *) exit 0;; esac\n' >"$app_bin"
+chmod +x "$app_bin"
+out="$(HOME="$APP_HOME" XDG_CONFIG_HOME="$APP_HOME/.config" PATH="/usr/bin:/bin" NO_COLOR=1 \
+  SEALGATE_APP_PATHS="$APP_HOME/Apps/SealGate.app" \
+  bash "$SCRIPT" update --stdiod-tag v0.6.23 --check --json 2>&1)"; rc=$?
+check "the desktop app's daemon is found with no unit and nothing on PATH" \
+  bash -c '[ "$1" -eq 10 ] && grep -q "\"owner\":\"desktop\"" <<<"$2"' _ "$rc" "$out"
 
 # install --from-source is the fix stdiod_update_hint gives for a cargo-built
 # daemon, so it must rebuild one that is already there; any other owner's copy
