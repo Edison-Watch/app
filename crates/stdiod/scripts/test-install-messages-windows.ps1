@@ -496,9 +496,21 @@ try {
             $script:NODE_DIR = Join-Path ([System.IO.Path]::GetTempPath()) ("mm-node-" + [guid]::NewGuid())
             New-Item -ItemType Directory -Path $script:NODE_DIR | Out-Null
             Set-Content -Path (Join-Path $script:NODE_DIR 'npx.cmd') -Value '@echo off'
-            try { $found = Find-TaskVisibleNpx }
-            finally { Remove-Item -Recurse -Force $script:NODE_DIR; $script:NODE_DIR = $savedDir }
-            Assert ($found -like '*npx.cmd') "found=$found"
+            # The machine/user PATH is emptied so a runner's own Node cannot
+            # answer first: only runtimes\node is left to find it in.
+            $savedPathDirs = ${function:Get-TaskPathDirs}
+            ${function:Get-TaskPathDirs} = { return , [string[]]@() }
+            $want = Join-Path $script:NODE_DIR 'npx.cmd'
+            try {
+                $found = Find-TaskVisibleNpx
+                Remove-Item -Force $want
+                $none = Find-TaskVisibleNpx
+            } finally {
+                ${function:Get-TaskPathDirs} = $savedPathDirs
+                Remove-Item -Recurse -Force $script:NODE_DIR; $script:NODE_DIR = $savedDir
+            }
+            Assert ($found -eq $want) "found=$found want=$want"
+            Assert (-not $none) "found $none with no npx.cmd anywhere"
         }
         Check 'Node: --node-version pins the build, NODE_VERSION_FALLBACK is set' {
             $saved = $script:NODE_VERSION

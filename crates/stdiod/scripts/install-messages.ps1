@@ -622,13 +622,16 @@ function Install-NodeUserspace {
 # npx.cmd the daemon's Scheduled Task can run: it starts with the machine
 # and user PATH from the registry, plus its own runtimes\node. A directory a
 # profile script put only on this session's PATH is not among them.
-function Find-TaskVisibleNpx {
+function Get-TaskPathDirs {
     $dirs = @()
     foreach ($scope in 'Machine', 'User') {
         $p = [Environment]::GetEnvironmentVariable('Path', $scope)
         if ($p) { $dirs += ($p -split ';') }
     }
-    $dirs += $script:NODE_DIR
+    return , [string[]]$dirs
+}
+function Find-TaskVisibleNpx {
+    $dirs = @(Get-TaskPathDirs) + @($script:NODE_DIR)
     foreach ($d in $dirs) {
         if (-not $d) { continue }
         $d = [Environment]::ExpandEnvironmentVariables($d.Trim().Trim('"'))
