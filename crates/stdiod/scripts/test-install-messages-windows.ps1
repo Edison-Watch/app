@@ -6,25 +6,26 @@
 .DESCRIPTION
   Run by .github/workflows/stdiod-installer-messages-windows.yml under BOTH Windows
   PowerShell 5.1 and PowerShell 7, since the installer promises to work on
-  the 5.1 that every Windows box ships. Nothing here needs a SealGate account,
-  a browser or a real message-mcp release: the device login is a human step,
-  and message-mcp is served from a fake release built here (a stub
-  message-mcp.exe in a zip, with its checksums.txt), reached through
-  MESSAGE_MCP_DOWNLOAD_BASE.
+  the 5.1 that every Windows box ships. Nothing here needs a SealGate account
+  or a browser: the device login is a human step. message-mcp itself is never
+  downloaded by the installer: the server it registers runs message-mcp's npm
+  launcher through npx, which fetches and updates message-mcp on its own.
 
   Sections 1 to 4 also run on macOS/Linux under pwsh (the installer itself
   refuses to run there; these sections call its functions directly):
     1. static: parse, PSScriptAnalyzer (errors only), 5.1-only syntax, no
-       Beeper-only code left
-    2. CLI surface: help, mcp-url, flag errors, exit codes, one-liner forms
+       Beeper-only code and no message-mcp download code left
+    2. CLI surface: help, mcp-url (launch + channel), flag errors, --mcp-tag
+       refused, MESSAGE_MCP_CHANNEL, exit codes, one-liner forms
     3. dry run: the full install preview must not touch the machine
-    4. message-mcp download against the fake release: verify, unpack, stable
-       path, VERSION receipt, update, no downgrade, checksum refusals
+    4. functions: the exact 'server add' argv per channel, the Node step's
+       consent gate, 409 handling, legacy message-mcp folders
   Windows only:
-    5. real deps: sealgate-stdiod downloaded and verified, message-mcp from
-       the fake release, update --check for both, doctor without a credential
+    5. real deps: Node and sealgate-stdiod downloaded and verified, update
+       --check, doctor and status without a credential, a legacy binary
     6. past the human edge: stub credential, Scheduled Task, a full install
-       run, and uninstall keeping a daemon another install still uses
+       run, and uninstall keeping a daemon another install still uses (and
+       removing the legacy binary)
 #>
 param(
     [string] $Script = (Join-Path $PSScriptRoot 'install-messages.ps1')
@@ -124,7 +125,16 @@ Check 'no Beeper-only code left' {
     $tokens = [System.Management.Automation.PSParser]::Tokenize($src, [ref]$err)
     $code = ($tokens | Where-Object { $_.Type -ne 'Comment' } | ForEach-Object { $_.Content }) -join "`n"
     if ($code -match $beeperOnly) { throw "found: $($matches[0])" }
-    if ($code -match 'BEEPER_|MCP_PKG|NODE_VERSION|Install-NodeUserspace') { throw "found: $($matches[0])" }
+    if ($code -match 'BEEPER_|MCP_PKG') { throw "found: $($matches[0])" }
+}
+Check 'no message-mcp download or update code left' {
+    $src = Get-Content -Path $Script -Raw
+    $err = $null
+    $tokens = [System.Management.Automation.PSParser]::Tokenize($src, [ref]$err)
+    $code = ($tokens | Where-Object { $_.Type -ne 'Comment' } | ForEach-Object { $_.Content }) -join "`n"
+    foreach ($gone in @('MESSAGE_MCP_TAG', 'MESSAGE_MCP_DOWNLOAD_BASE', 'Install-MessageMcp', 'Ensure-MessageMcp', 'MIN_STDIOD_VERSION', 'message-mcp-windows-amd64', 'MCP_VERSION_FILE', 'Find-McpOnPath')) {
+        Assert (-not ($code -match [regex]::Escape($gone))) "found: $gone"
+    }
 }
 Check 'PSScriptAnalyzer reports no errors' {
     if (-not (Get-Module -ListAvailable PSScriptAnalyzer)) {
@@ -144,11 +154,11 @@ Check '--help exits 0, names both one-liner forms and the messages flags' {
     Assert ($r.Rc -eq 0) "rc=$($r.Rc)"
     Assert ($r.Out -match 'irm https://raw\.githubusercontent\.com/.*install-messages\.ps1 \| iex') 'one-liner missing'
     Assert ($r.Out -match 'scriptblock') 'scriptblock form missing'
-    foreach ($needle in @('--mcp-tag', 'MESSAGE_MCP_TAG', '--purge', 'default messages)', '--no-skills', '--stdiod-tag')) {
+    foreach ($needle in @('MESSAGE_MCP_CHANNEL', 'npx -y https://github.com/Edison-Watch/message-mcp/releases/latest/download/message-mcp-npm.tgz --channel', '--node-version', '--purge', 'default messages)', '--no-skills', '--stdiod-tag')) {
         Assert ($r.Out -match [regex]::Escape($needle)) "help lacks $needle"
     }
     if ($r.Out -match $beeperOnly) { throw "Beeper text in help: $($matches[0])" }
-    foreach ($gone in @('--oauth-wait', '--beeper-wait', '--no-preauth', '--node-version')) {
+    foreach ($gone in @('--oauth-wait', '--beeper-wait', '--no-preauth', '--mcp-tag', 'MESSAGE_MCP_TAG', 'MESSAGE_MCP_DOWNLOAD_BASE')) {
         Assert (-not ($r.Out -match [regex]::Escape($gone))) "help still lists $gone"
     }
 }
@@ -204,14 +214,66 @@ $newFns = @(Get-ChildItem function: | ForEach-Object { $_.Name } | Where-Object 
     Assert ($out -match 'ran=True err=(\r?\n|$)') "the script did not run cleanly: $out"
     Assert ($out -match 'Continue\|Continue\|\|0') "session changed: $out"
 }
-Check 'mcp-url --json --demo prints valid JSON with the demo backend and the stable exe path' {
+# The launch the dashboard's catalog entry names, per channel.
+$launcherUrl = 'https://github.com/Edison-Watch/message-mcp/releases/latest/download/message-mcp-npm.tgz'
+function Get-JsonLine([string]$Out) { return (($Out -split "`n" | Where-Object { $_ -like '{*' } | Select-Object -First 1) | ConvertFrom-Json) }
+function Assert-Launch($J, [string]$Channel) {
+    Assert ($J.command -ceq 'npx') "command=$($J.command)"
+    $got = @($J.args) -join ' '
+    Assert ($got -ceq "-y $launcherUrl --channel $Channel") "args=$got"
+    Assert (@($J.args).Count -eq 4) "args count=$(@($J.args).Count)"
+    Assert ($J.channel -ceq $Channel) "channel=$($J.channel)"
+}
+Check 'mcp-url --json --demo prints valid JSON with the demo backend and the demo launch' {
     $r = Run @('mcp-url', '--json', '--demo')
     Assert ($r.Rc -eq 0) "rc=$($r.Rc)"
-    $j = ($r.Out -split "`n" | Where-Object { $_ -like '{*' } | Select-Object -First 1) | ConvertFrom-Json
+    $j = Get-JsonLine $r.Out
     Assert ($j.mcp_url -eq 'https://demo-dashboard.sealgate.ai/mcp') "mcp_url=$($j.mcp_url)"
     Assert ($j.server -eq 'messages') "server=$($j.server)"
-    Assert ($j.message_mcp -match 'sealgate-stdiod[\\/]runtimes[\\/]message-mcp[\\/]message-mcp\.exe$') "message_mcp=$($j.message_mcp)"
-    Assert ($j.command -ceq 'message-mcp') "command=$($j.command)"
+    Assert-Launch $j 'demo'
+    Assert (-not ($j.PSObject.Properties.Name -contains 'message_mcp')) "still names a binary: $($r.Out)"
+}
+Check 'mcp-url --json on the default backend: the stable launch' {
+    $r = Run @('mcp-url', '--json')
+    Assert ($r.Rc -eq 0) "rc=$($r.Rc)"
+    Assert-Launch (Get-JsonLine $r.Out) 'stable'
+}
+Check 'mcp-url reports the launch as what it would submit, not what runs' {
+    $j = Get-JsonLine (Run @('mcp-url', '--json')).Out
+    Assert ($j.submitted -eq $false) "submitted=$($j.submitted)"
+    $r = Run @('mcp-url')
+    Assert ($r.Out -match 'is what this script submits; a server approved earlier keeps the launch it was approved with') $r.Out
+}
+Check 'a <name>-demo.<domain> backend is a demo backend too' {
+    $r = Run @('mcp-url', '--json', '--sg-backend', 'https://acme-demo.example.com')
+    Assert-Launch (Get-JsonLine $r.Out) 'demo'
+}
+Check 'MESSAGE_MCP_CHANNEL overrides the backend''s channel, any case' {
+    $env:MESSAGE_MCP_CHANNEL = 'stable'
+    try { $r = Run @('mcp-url', '--json', '--demo') } finally { Remove-Item Env:MESSAGE_MCP_CHANNEL }
+    Assert-Launch (Get-JsonLine $r.Out) 'stable'
+    $env:MESSAGE_MCP_CHANNEL = 'DEMO'
+    try { $r = Run @('mcp-url', '--json') } finally { Remove-Item Env:MESSAGE_MCP_CHANNEL }
+    Assert-Launch (Get-JsonLine $r.Out) 'demo'
+}
+Check 'an invalid MESSAGE_MCP_CHANNEL exits 1 with a fix line' {
+    $env:MESSAGE_MCP_CHANNEL = 'beta'
+    try { $r = Run @('mcp-url', '--json') } finally { Remove-Item Env:MESSAGE_MCP_CHANNEL }
+    Assert ($r.Rc -eq 1) "rc=$($r.Rc)"
+    Assert ($r.Out -match "MESSAGE_MCP_CHANNEL must be 'stable' or 'demo', not 'beta'") $r.Out
+    Assert ($r.Out -match 'fix:') 'no fix line'
+}
+Check 'a bad MESSAGE_MCP_CHANNEL does not block commands that never use it' {
+    $env:MESSAGE_MCP_CHANNEL = 'beta'
+    try { $r = Run @('help') } finally { Remove-Item Env:MESSAGE_MCP_CHANNEL }
+    Assert ($r.Rc -eq 0) "rc=$($r.Rc) out=$($r.Out)"
+    Assert ($r.Out -notmatch 'MESSAGE_MCP_CHANNEL must be') $r.Out
+}
+Check '--mcp-tag is refused: message-mcp updates itself through the launcher' {
+    $r = Run @('install', '--mcp-tag', 'v0.3.0')
+    Assert ($r.Rc -eq 1) "rc=$($r.Rc)"
+    Assert ($r.Out -match '--mcp-tag is no longer supported: message-mcp updates itself through its npm launcher') $r.Out
+    Assert ($r.Out -match 'fix: .*MESSAGE_MCP_CHANNEL') $r.Out
 }
 Check 'SG_BACKEND and SERVER_NAME env vars steer mcp-url like the flags' {
     $env:SG_BACKEND = 'https://example.test/'
@@ -237,7 +299,7 @@ Check 'Beeper-only flags are unknown here' {
     }
 }
 Check 'flag without a value exits 1' {
-    $r = Run @('install', '--mcp-tag', '--no-open')
+    $r = Run @('install', '--node-version', '--no-open')
     Assert ($r.Rc -eq 1 -and $r.Out -match "needs a value") $r.Out
 }
 Check 'stray positional exits 1' {
@@ -276,8 +338,8 @@ Write-Host '== 3. dry run'
 Check 'install --dry-run previews every step and changes nothing' {
     $localApp = if ($env:LOCALAPPDATA) { $env:LOCALAPPDATA } else { Join-Path $HOME 'AppData\Local' }
     $stdiodDir = Join-Path $localApp 'Programs\sealgate-stdiod'
-    $mcpDir = Join-Path $localApp 'Programs\sealgate-stdiod\runtimes\message-mcp'
-    $before = @((Test-Path $stdiodDir), (Test-Path $mcpDir))
+    $nodeDir = Join-Path $localApp 'Programs\sealgate-stdiod\runtimes\node'
+    $before = @((Test-Path $stdiodDir), (Test-Path $nodeDir))
     $argv = @('install', '--dry-run', '--demo', '--no-open')
     if ($onWindows) {
         $r = Run $argv
@@ -290,23 +352,29 @@ Check 'install --dry-run previews every step and changes nothing' {
     }
     Assert ($r.Rc -eq 0) "rc=$($r.Rc)`n$($r.Out)"
     foreach ($needle in @(
-            'Checking prerequisites', "dep 'message-mcp' missing; would download message-mcp-windows-amd64.zip",
+            'Checking prerequisites',
             'would run: sealgate-stdiod login --backend https://demo-dashboard.sealgate.ai --no-open',
-            'would run: sealgate-stdiod install', 'runtimes',
+            'would run: sealgate-stdiod install',
             'SealGate side wired', "link my WhatsApp", 'mcp_url: https://demo-dashboard.sealgate.ai/mcp')) {
         Assert ($r.Out -match [regex]::Escape($needle)) "missing '$needle' in:`n$($r.Out)"
     }
+    # Without an npx the preview names the Node download (a hosted Windows
+    # runner ships Node, and a present npx is used as is).
+    if (-not (Get-Command 'npx.cmd' -ErrorAction SilentlyContinue)) {
+        Assert ($r.Out -match "dep 'npx' missing; would download the official Node\.js LTS zip into [^\n]*sealgate-stdiod[\\/]runtimes[\\/]node") "no Node preview:`n$($r.Out)"
+    }
     if ($r.Out -match $beeperOnly) { throw "Beeper text in the preview: $($matches[0])" }
-    Assert ($r.Out -match "unpack message-mcp\.exe into [^\n]*sealgate-stdiod[\\/]runtimes[\\/]message-mcp") "message-mcp not headed for the daemon's runtimes folder:`n$($r.Out)"
+    Assert (-not ($r.Out -match 'message-mcp-windows-amd64|runtimes[\\/]message-mcp')) "the preview still downloads message-mcp:`n$($r.Out)"
     Assert (-not ($r.Out -match 'user PATH')) "the preview changes PATH:`n$($r.Out)"
-    # Exactly the marketplace launch: the bare command, nothing after it.
-    Assert ($r.Out -match '(?m)would run: sealgate-stdiod server add messages --display-name Messages --command message-mcp\s*$') "server add is not the bare launch:`n$($r.Out)"
-    $after = @((Test-Path $stdiodDir), (Test-Path $mcpDir))
+    # Exactly the catalog launch on the demo channel, nothing after it.
+    $want = "would run: sealgate-stdiod server add messages --display-name Messages --command npx --arg=-y --arg=$launcherUrl --arg=--channel --arg=demo"
+    Assert ($r.Out -match ('(?m)' + [regex]::Escape($want) + '\s*$')) "server add is not the launcher launch:`n$($r.Out)"
+    $after = @((Test-Path $stdiodDir), (Test-Path $nodeDir))
     Assert (($before -join ',') -eq ($after -join ',')) 'dry run created an install dir'
 }
 
 Write-Host ''
-Write-Host '== 4. message-mcp from a fake release'
+Write-Host '== 4. functions: launch, Node, 409s, legacy folders'
 # Dot-sourcing the installer defines its functions and returns before the
 # dispatch (its own guard), so its steps can be called one by one.
 . $Script
@@ -314,257 +382,186 @@ Initialize-Colors
 $script:ASSUME_YES = $true
 $script:INSTALL_DEPS = $true
 
-# The fake release: one folder per tag under $rel, each with the zip and a
-# checksums.txt, as on GitHub. On Windows the stub is a real exe that answers
-# --version; elsewhere any bytes do, and --version is answered below.
-$rel = New-TestDir
-$asset = 'message-mcp-windows-amd64.zip'
-function New-StubExe([string]$Path, [string]$Version) {
-    if ($onWindows) {
-        $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
-        if (-not (Test-Path $csc)) { $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework\v4.0.30319\csc.exe' }
-        $src = "$Path.cs"
-        [System.IO.File]::WriteAllText($src, "class P { static int Main(string[] a) { System.Console.WriteLine(""message-mcp $Version""); return 0; } }")
-        $null = & $csc /nologo /target:exe "/out:$Path" $src
-        if ($LASTEXITCODE -ne 0) { throw "csc failed for $Path" }
-        Remove-Item $src -Force
-    } else {
-        [System.IO.File]::WriteAllText($Path, "stub message-mcp $Version")
-    }
+# The backend (and MESSAGE_MCP_CHANNEL) this run resolved the channel from.
+function Use-Channel([string]$Backend, [string]$Override = '') {
+    $script:SG_BACKEND = $Backend
+    $script:MESSAGE_MCP_CHANNEL = $Override
+    Resolve-McpChannel
 }
-# $Layout: 'ok', 'badsum' (checksums.txt names another hash), 'nosums' (no
-# checksums.txt), 'absent' (checksums.txt lists only another asset),
-# 'nested' (the exe in a subfolder of the zip).
-function New-FakeRelease([string]$Tag, [string]$Layout = 'ok') {
-    $dir = Join-Path $rel $Tag
-    $stage = Join-Path $dir 'stage'
-    $null = New-Item -ItemType Directory -Force -Path $stage
-    $exeDir = if ($Layout -eq 'nested') { Join-Path $stage 'bin' } else { $stage }
-    $null = New-Item -ItemType Directory -Force -Path $exeDir
-    New-StubExe (Join-Path $exeDir 'message-mcp.exe') ($Tag -replace '^v', '')
-    [System.IO.File]::WriteAllText((Join-Path $stage 'LICENSE'), 'test')
-    $zip = Join-Path $dir $asset
-    Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip -Force
-    Remove-Item $stage -Recurse -Force
-    $hash = (Get-FileHash -Path $zip -Algorithm SHA256).Hash.ToLowerInvariant()
-    switch ($Layout) {
-        'badsum' { $hash = ('0' * 64) }
-        'absent' { }
-    }
-    $name = if ($Layout -eq 'absent') { 'message-mcp-linux-amd64.tar.gz' } else { $asset }
-    if ($Layout -ne 'nosums') {
-        [System.IO.File]::WriteAllText((Join-Path $dir 'checksums.txt'), "$hash  $name`n$('1' * 64)  message-mcp-darwin-arm64.tar.gz`n")
-    }
+function Get-AddLine([string]$Channel, [string]$Name = 'messages') {
+    return "server add $Name --display-name Messages --command npx --arg=-y --arg=$launcherUrl --arg=--channel --arg=$Channel"
 }
-New-FakeRelease 'v0.0.1'
-New-FakeRelease 'v0.0.2'
-New-FakeRelease 'v0.0.3' 'badsum'
-New-FakeRelease 'v0.0.4' 'nosums'
-New-FakeRelease 'v0.0.5' 'absent'
-New-FakeRelease 'v0.0.6' 'nested'
-$relUrl = [System.Uri]::new($rel).AbsoluteUri
-
-if (-not $onWindows) {
-    # No Windows exe runs here: answer message-mcp.exe --version the way the
-    # real one does, and fail every other native call.
-    function Invoke-Native([string]$File, [string[]]$ArgList) {
-        if ($File -like '*message-mcp.exe' -and $ArgList -contains '--version') { $script:LastRc = 0; return 'message-mcp 0.0.0-stub' }
-        $script:LastRc = 127
-        return "command not found: $File"
-    }
-}
-
-# A private install folder for this section.
-$mcpHome = New-TestDir
-$saved = @{ Dir = $script:MCP_DIR; Exe = $script:MCP_EXE; Ver = $script:MCP_VERSION_FILE }
-$script:MCP_DIR = Join-Path $mcpHome 'Programs\sealgate-stdiod\runtimes\message-mcp'
-$script:MCP_EXE = Join-Path $script:MCP_DIR 'message-mcp.exe'
-$script:MCP_VERSION_FILE = Join-Path $script:MCP_DIR 'VERSION'
-$script:MESSAGE_MCP_DOWNLOAD_BASE = $relUrl
-function Use-McpTag([string]$Tag) {
-    $script:MESSAGE_MCP_TAG = $Tag
-    $script:MCP_TARGET_RESOLVED = $false
-    $script:MCP_TARGET_TAG = ''
-    $script:MCP_NO_RELEASE = $false
-    $script:MCP_UPGRADED = $false
-}
-function Get-ExeHash { return (Get-FileHash -Path $script:MCP_EXE -Algorithm SHA256).Hash }
-
+$savedFns = @{ Prof = ${function:Get-ProfileArgs}; Active = ${function:Get-StdiodActiveExe}; Saved = ${function:Get-StdiodSavedBackend} }
+$savedExe = $script:STDIOD_EXE
+$legacyHome = New-TestDir
 try {
-    Check 'missing message-mcp is installed from the release, verified, at the stable path' {
-        Use-McpTag 'v0.0.1'
-        Ensure-MessageMcp
-        Assert (Test-Path $script:MCP_EXE) 'message-mcp.exe missing'
-        Assert ((Get-Content -Raw $script:MCP_VERSION_FILE).Trim() -eq '0.0.1') "VERSION: $(Get-Content -Raw $script:MCP_VERSION_FILE)"
-        Assert ((Get-MessageMcpInstalledVersion) -eq '0.0.1') "installed: $(Get-MessageMcpInstalledVersion)"
-        Assert (-not $script:MCP_UPGRADED) 'a first install counts as an upgrade (it would restart the daemon)'
-        Assert (-not (Test-Path (Join-Path $script:MCP_DIR 'LICENSE'))) 'the zip''s other files were copied too'
-        $left = @(Get-ChildItem $script:MCP_DIR | Where-Object { $_.Name -match '\.(new|old)-' })
-        Assert ($left.Count -eq 0) "leftovers: $($left.Name -join ', ')"
-        $tmp = @(Get-ChildItem ([System.IO.Path]::GetTempPath()) -Filter 'install-messages-mcp-*' -ErrorAction SilentlyContinue)
-        Assert ($tmp.Count -eq 0) "temp folders left: $($tmp.Name -join ', ')"
+    ${function:Get-ProfileArgs} = { return @() }
+
+    Check 'server add argv on a stable backend: npx and the launcher, channel stable' {
+        Use-Channel 'https://dashboard.sealgate.ai'
+        $a = @(Get-ServerAddArgs 'messages')
+        $want = @('server', 'add', 'messages', '--display-name', 'Messages', '--command', 'npx', '--arg=-y', "--arg=$launcherUrl", '--arg=--channel', '--arg=stable')
+        Assert ($a.Count -eq $want.Count) "argv: $($a -join ' ')"
+        for ($i = 0; $i -lt $want.Count; $i++) { Assert ($a[$i] -ceq $want[$i]) "argv[$i]=$($a[$i]), want $($want[$i])" }
     }
-    Check 'the same release again changes nothing' {
-        $h = Get-ExeHash
-        $stamp = (Get-Item $script:MCP_EXE).LastWriteTimeUtc
-        Use-McpTag 'v0.0.1'
-        Ensure-MessageMcp
-        Assert ((Get-Item $script:MCP_EXE).LastWriteTimeUtc -eq $stamp) 'the exe was rewritten'
-        Assert ((Get-ExeHash) -eq $h) 'the exe changed'
+    Check 'server add argv on a demo backend: channel demo' {
+        Use-Channel 'https://demo-dashboard.sealgate.ai'
+        Assert ((@(Get-ServerAddArgs 'messages') -join ' ') -ceq (Get-AddLine 'demo')) (@(Get-ServerAddArgs 'messages') -join ' ')
+        Use-Channel 'https://acme-demo.example.com'
+        Assert ($script:MCP_CHANNEL -ceq 'demo') "channel=$($script:MCP_CHANNEL)"
+        Use-Channel 'https://demo.example.com'
+        Assert ($script:MCP_CHANNEL -ceq 'stable') "a host merely named demo is demo: $($script:MCP_CHANNEL)"
     }
-    Check 'a newer release (tag given without v) replaces the exe in place and marks an upgrade' {
-        $h = Get-ExeHash
-        Use-McpTag '0.0.2'
-        Ensure-MessageMcp
-        Assert ((Get-MessageMcpInstalledVersion) -eq '0.0.2') "installed: $(Get-MessageMcpInstalledVersion)"
-        Assert ((Get-ExeHash) -ne $h) 'the exe did not change'
-        Assert $script:MCP_UPGRADED 'not marked as an upgrade'
+    Check 'MESSAGE_MCP_CHANNEL overrides the backend either way' {
+        Use-Channel 'https://demo-dashboard.sealgate.ai' 'stable'
+        Assert ((@(Get-ServerAddArgs 'messages') -join ' ') -ceq (Get-AddLine 'stable')) (@(Get-ServerAddArgs 'messages') -join ' ')
+        Use-Channel 'https://dashboard.sealgate.ai' 'Demo'
+        Assert ((@(Get-ServerAddArgs 'messages') -join ' ') -ceq (Get-AddLine 'demo')) (@(Get-ServerAddArgs 'messages') -join ' ')
     }
-    Check 'an older release is not a downgrade target' {
-        $h = Get-ExeHash
-        Use-McpTag 'v0.0.1'
-        Ensure-MessageMcp
-        Assert ((Get-MessageMcpInstalledVersion) -eq '0.0.2') "installed: $(Get-MessageMcpInstalledVersion)"
-        Assert ((Get-ExeHash) -eq $h) 'the exe changed'
+    Check 'an invalid MESSAGE_MCP_CHANNEL dies with a fix' {
+        $died = ''; $fix = ''
+        try { Use-Channel 'https://dashboard.sealgate.ai' 'nightly' } catch { $died = $_.Exception.Message; $fix = $_.Exception.Data['fix'] }
+        Assert ($died -match "MESSAGE_MCP_CHANNEL must be 'stable' or 'demo', not 'nightly'") "[$died]"
+        Assert ($fix -match 'stable or demo') "fix: $fix"
     }
-    Check 'checksum mismatch: refused with a fix line, installed exe untouched' {
-        $h = Get-ExeHash
-        Use-McpTag 'v0.0.3'
-        $died = ''
-        try { Ensure-MessageMcp } catch { $died = $_.Exception.Message; $fix = $_.Exception.Data['fix'] }
-        Assert ($died -match 'checksum mismatch for message-mcp-windows-amd64\.zip') "no refusal: [$died]"
-        Assert ($died -match 'expected 0{64}') $died
-        Assert ($fix -match '--mcp-tag') "fix: $fix"
-        Assert ((Get-ExeHash) -eq $h) 'the exe changed'
-        Assert ((Get-MessageMcpInstalledVersion) -eq '0.0.2') "installed: $(Get-MessageMcpInstalledVersion)"
+    Check 'the channel follows a saved demo session when no backend is named' {
+        ${function:Get-StdiodSavedBackend} = { return 'https://demo-dashboard.sealgate.ai' }
+        $script:SG_BACKEND_SET = $false
+        $script:SG_BACKEND = 'https://dashboard.sealgate.ai'
+        $script:MESSAGE_MCP_CHANNEL = ''
+        $null = Resolve-Backend 6>&1
+        Resolve-McpChannel
+        Assert ($script:MCP_CHANNEL -ceq 'demo') "channel=$($script:MCP_CHANNEL) backend=$($script:SG_BACKEND)"
+        ${function:Get-StdiodSavedBackend} = $savedFns.Saved
     }
-    Check 'asset missing from checksums.txt: refused as a mismatch' {
-        Use-McpTag 'v0.0.5'
-        $died = ''
-        try { $null = Install-MessageMcp } catch { $died = $_.Exception.Message }
-        Assert ($died -match 'checksum mismatch.*expected <absent>') "no refusal: [$died]"
+    Check 'every arg goes in the --arg=VALUE form (clap would read -y and --channel as options)' {
+        Use-Channel 'https://dashboard.sealgate.ai'
+        $a = @(Get-ServerAddArgs 'messages')
+        $i = [array]::IndexOf($a, '--command')
+        Assert ($a[$i + 1] -ceq 'npx') "command: $($a[$i + 1])"
+        $rest = @($a[($i + 2)..($a.Count - 1)])
+        Assert ($rest.Count -eq 4) "args: $($rest -join ' ')"
+        foreach ($x in $rest) { Assert ($x.StartsWith('--arg=')) "not --arg=: $x" }
     }
-    Check 'no checksums.txt: the unverified download is refused' {
-        Use-McpTag 'v0.0.4'
-        $ok = Install-MessageMcp *>&1 | ForEach-Object { $_ }
-        Assert ($ok -contains $false) "installed without checksums: $ok"
-        Assert ((Get-MessageMcpInstalledVersion) -eq '0.0.2') "installed: $(Get-MessageMcpInstalledVersion)"
+    Check 'the --json result names the command, args and channel, and no binary path' {
+        Use-Channel 'https://demo-dashboard.sealgate.ai'
+        $script:JSON = $true
+        try { $line = (Write-Result | Out-String).Trim() } finally { $script:JSON = $false }
+        $j = $line | ConvertFrom-Json
+        Assert-Launch $j 'demo'
+        Assert ($line -match '"args":\["-y",') "args is not a plain JSON array: $line"
+        Assert (-not ($j.PSObject.Properties.Name -contains 'message_mcp')) $line
     }
-    Check 'an update that cannot be verified dies and keeps the installed one' {
-        Use-McpTag 'v0.0.4'
-        $died = ''
-        try { Ensure-MessageMcp } catch { $died = $_.Exception.Message }
-        Assert ($died -match 'could not update message-mcp to v0\.0\.4.*0\.0\.2 is still installed') "[$died]"
+    Check 'messages show the launch as one line' {
+        Use-Channel 'https://dashboard.sealgate.ai'
+        Assert ((Get-McpLaunchLine) -ceq "npx -y $launcherUrl --channel stable") (Get-McpLaunchLine)
     }
-    Check 'exe not at the zip root: refused' {
-        Use-McpTag 'v0.0.6'
-        $ok = Install-MessageMcp *>&1 | ForEach-Object { $_ }
-        Assert ($ok -contains $false) "installed a nested exe: $ok"
-        Assert ((Get-MessageMcpInstalledVersion) -eq '0.0.2') "installed: $(Get-MessageMcpInstalledVersion)"
-    }
-    Check 'a tag the release folder does not have: refused' {
-        Use-McpTag 'v9.9.9'
-        $ok = Install-MessageMcp *>&1 | ForEach-Object { $_ }
-        Assert ($ok -contains $false) "installed from nothing: $ok"
-    }
-    Check 'no release at all: a fresh install says so and does not fall back' {
-        Remove-Item $script:MCP_DIR -Recurse -Force
-        Use-McpTag ''
-        # What Get-LatestMessageMcpTag reports for a repo without releases.
-        $script:MCP_TARGET_RESOLVED = $true; $script:MCP_TARGET_TAG = ''; $script:MCP_NO_RELEASE = $true
-        $died = ''
-        try { Ensure-MessageMcp } catch { $died = $_.Exception.Message }
-        Assert ($died -match 'message-mcp has no release yet') "[$died]"
-        Assert (-not (Test-Path $script:MCP_EXE)) 'something was installed'
-    }
-    Check 'served over HTTP (not file://), the download works the same' {
-        $py = @('python3', 'python') | Where-Object { Get-Command $_ -ErrorAction SilentlyContinue } | Select-Object -First 1
-        if (-not $py) { throw 'no python on this machine for a local HTTP server' }
-        $l = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0); $l.Start(); $port = $l.LocalEndpoint.Port; $l.Stop()
-        $srv = Start-Process -FilePath (Get-Command $py).Source -ArgumentList @('-m', 'http.server', "$port", '--bind', '127.0.0.1', '--directory', $rel) -PassThru -RedirectStandardOutput (Join-Path $mcpHome 'http.out') -RedirectStandardError (Join-Path $mcpHome 'http.err')
-        try {
-            $up = $false
-            for ($i = 0; $i -lt 40 -and -not $up; $i++) {
-                try { $null = Invoke-WebRequest -Uri "http://127.0.0.1:$port/v0.0.1/checksums.txt" -UseBasicParsing -TimeoutSec 2; $up = $true } catch { Start-Sleep -Milliseconds 250 }
+
+    # The Node step, as in install-beeper.ps1: npx.cmd on PATH, else the
+    # official zip into the daemon's runtimes\node behind the consent gate.
+    # A runner's own Node is hidden for these checks.
+    $savedPath = $env:Path
+    if ($onWindows) { $env:Path = (($env:Path -split ';') | Where-Object { $_ -and -not (Test-Path (Join-Path $_ 'npx.cmd')) }) -join ';' }
+    try {
+        Check 'Node: a missing npx is previewed as the per-user Node.js download' {
+            Assert (-not (Test-Command 'npx.cmd')) 'could not hide npx.cmd'
+            $script:DRY_RUN = $true
+            try { $text = (Ensure-Node 6>&1 | ForEach-Object { "$_" }) -join "`n" } finally { $script:DRY_RUN = $false }
+            Assert ($text -match "dep 'npx' missing; would download the official Node\.js LTS zip into [^\n]*sealgate-stdiod[\\/]runtimes[\\/]node") $text
+        }
+        Check 'Node: without --install-deps a missing npx is an error naming the fix' {
+            $script:INSTALL_DEPS = $false; $script:INTERACTIVE = $false
+            $died = ''; $fix = ''
+            try { Ensure-Node } catch { $died = $_.Exception.Message; $fix = $_.Exception.Data['fix'] } finally { $script:INSTALL_DEPS = $true }
+            Assert ($died -eq "'npx' is not installed") "[$died]"
+            Assert ($fix -match 'nodejs\.org' -and $fix -match '--install-deps') "fix: $fix"
+        }
+        Check 'Node: an npx only on this session''s PATH does not count, the task cannot see it' {
+            # npx.cmd resolves for this session, but not on the machine/user
+            # PATH or in runtimes\node, which is all the Scheduled Task sees.
+            $savedFns = @{ Cmd = ${function:Test-Command}; Task = ${function:Find-TaskVisibleNpx} }
+            ${function:Test-Command} = { param([string]$Name) return ($Name -eq 'npx.cmd') }
+            ${function:Find-TaskVisibleNpx} = { return $null }
+            $script:DRY_RUN = $true
+            try { $text = (Ensure-Node 6>&1 | ForEach-Object { "$_" }) -join "`n" }
+            finally {
+                $script:DRY_RUN = $false
+                ${function:Test-Command} = $savedFns.Cmd; ${function:Find-TaskVisibleNpx} = $savedFns.Task
             }
-            Assert $up 'the local HTTP server did not come up'
-            $script:MESSAGE_MCP_DOWNLOAD_BASE = "http://127.0.0.1:$port"
-            Use-McpTag 'v0.0.2'
-            Ensure-MessageMcp
-            Assert ((Get-MessageMcpInstalledVersion) -eq '0.0.2') "installed: $(Get-MessageMcpInstalledVersion)"
-            Use-McpTag 'v0.0.3'
-            $died = ''
-            try { Ensure-MessageMcp } catch { $died = $_.Exception.Message }
-            Assert ($died -match 'checksum mismatch') "no refusal over HTTP: [$died]"
-        } finally {
-            Stop-Process -Id $srv.Id -Force -ErrorAction SilentlyContinue
-            $script:MESSAGE_MCP_DOWNLOAD_BASE = $relUrl
+            Assert ($text -match "is only on this session's PATH") $text
+            Assert ($text -match "would download the official Node\.js LTS zip") $text
+        }
+        if ($onWindows) {
+            Check 'Node: the task PATH comes back as one entry per directory' {
+                $dirs = @(Get-TaskPathDirs)
+                $machine = @(([Environment]::GetEnvironmentVariable('Path', 'Machine')) -split ';')
+                Assert ($dirs.Count -ge $machine.Count) "got $($dirs.Count) entries for $($machine.Count) machine PATH entries"
+                foreach ($d in $dirs) { Assert ($d -is [string]) "an entry is a $($d.GetType().FullName), not a string" }
+            }
+        }
+        Check 'Node: an npx.cmd on the machine or user PATH is one the task can run' {
+            # Two PATH entries, Node in the second: every entry must be searched.
+            $base = Join-Path ([System.IO.Path]::GetTempPath()) ("mm-taskpath-" + [guid]::NewGuid())
+            $a = Join-Path $base 'a'; $b = Join-Path $base 'b'
+            New-Item -ItemType Directory -Path $a, $b | Out-Null
+            Set-Content -Path (Join-Path $b 'npx.cmd') -Value '@echo off'
+            $script:taskDirs = @($a, $b)
+            $savedPathDirs = ${function:Get-TaskPathDirs}
+            ${function:Get-TaskPathDirs} = { return $script:taskDirs }
+            try { $found = Find-TaskVisibleNpx }
+            finally { ${function:Get-TaskPathDirs} = $savedPathDirs; Remove-Item -Recurse -Force $base }
+            Assert ($found -eq (Join-Path $b 'npx.cmd')) "found=$found"
+        }
+        Check 'Node: an npx.cmd in runtimes\node is one the task can run' {
+            $savedDir = $script:NODE_DIR
+            $script:NODE_DIR = Join-Path ([System.IO.Path]::GetTempPath()) ("mm-node-" + [guid]::NewGuid())
+            New-Item -ItemType Directory -Path $script:NODE_DIR | Out-Null
+            Set-Content -Path (Join-Path $script:NODE_DIR 'npx.cmd') -Value '@echo off'
+            # The machine/user PATH is emptied so a runner's own Node cannot
+            # answer first: only runtimes\node is left to find it in.
+            $savedPathDirs = ${function:Get-TaskPathDirs}
+            ${function:Get-TaskPathDirs} = { return @() }
+            $want = Join-Path $script:NODE_DIR 'npx.cmd'
+            try {
+                $found = Find-TaskVisibleNpx
+                Remove-Item -Force $want
+                $none = Find-TaskVisibleNpx
+            } finally {
+                ${function:Get-TaskPathDirs} = $savedPathDirs
+                Remove-Item -Recurse -Force $script:NODE_DIR; $script:NODE_DIR = $savedDir
+            }
+            Assert ($found -eq $want) "found=$found want=$want"
+            Assert (-not $none) "found $none with no npx.cmd anywhere"
+        }
+        Check 'Node: --node-version pins the build, NODE_VERSION_FALLBACK is set' {
+            $saved = $script:NODE_VERSION
+            try {
+                Assert (-not (Parse-Flags @('--node-version', 'v22.1.0'))) 'parsed as --help'
+                Assert ($script:NODE_VERSION -eq 'v22.1.0') "NODE_VERSION=$($script:NODE_VERSION)"
+            } finally { $script:NODE_VERSION = $saved }
+            Assert ($script:NODE_VERSION_FALLBACK -match '^v\d+\.\d+\.\d+$') $script:NODE_VERSION_FALLBACK
+        }
+    } finally { $env:Path = $savedPath }
+    if ($onWindows -and (Test-Command 'npx.cmd')) {
+        Check 'Node: a present npx is used as is' {
+            $text = (Ensure-Node 6>&1 | ForEach-Object { "$_" }) -join "`n"
+            Assert (-not $text) "Ensure-Node said: $text"
         }
     }
-    Check 'the registered command is the bare marketplace launch, no path and no args' {
-        $a = Get-ServerAddArgs 'messages'
-        $i = [array]::IndexOf($a, '--command')
-        Assert ($i -ge 0 -and $a[$i + 1] -ceq 'message-mcp' -and $i + 2 -eq $a.Count) "args: $($a -join ' ')"
-        Assert (-not ($a -match '^--arg')) "args: $($a -join ' ')"
-        Assert ($a -contains 'Messages') "no display name: $($a -join ' ')"
-    }
-    Check 'the command resolves the way the daemon resolves it: first folder wins, PATHEXT order' {
-        $first = Join-Path $mcpHome 'other'; $ours = Join-Path $mcpHome 'ours'
-        $null = New-Item -ItemType Directory -Force -Path $first, $ours
-        [System.IO.File]::WriteAllText((Join-Path $ours 'message-mcp.exe'), 'x')
-        Assert ((Find-McpOnPath @($first, $ours)) -eq (Join-Path $ours 'message-mcp.exe')) 'not found in the second folder'
-        [System.IO.File]::WriteAllText((Join-Path $first 'message-mcp.cmd'), 'x')
-        Assert ((Find-McpOnPath @($first, $ours)) -eq (Join-Path $first 'message-mcp.cmd')) 'an earlier folder does not shadow'
-        [System.IO.File]::WriteAllText((Join-Path $first 'message-mcp.exe'), 'x')
-        Assert ((Find-McpOnPath @($first, $ours)) -eq (Join-Path $first 'message-mcp.exe')) '.exe does not come before .cmd'
-        Assert ((Find-McpOnPath @((Join-Path $mcpHome 'none'))) -eq '') 'found in an empty PATH'
-    }
-    Check 'message-mcp goes in the runtimes folder the daemon at hand searches' {
-        $one = Join-Path (Join-Path $mcpHome 'Programs') 'sealgate-stdiod'
-        Assert ((Get-McpDirFor (Join-Path $one 'sealgate-stdiod.exe')) -eq (Join-Path $one 'runtimes\message-mcp')) 'one-liner layout'
-        $res = Join-Path (Join-Path $mcpHome 'SealGate') 'resources'
-        $desk = Join-Path (Join-Path $res 'bin') 'sealgate-stdiod.exe'
-        Assert ((Get-McpDirFor $desk) -eq (Join-Path $res 'runtimes\message-mcp')) "desktop layout: $(Get-McpDirFor $desk)"
-    }
-    Check 'the daemon searches PATH first, then its runtimes folders (PATH wins)' {
-        $bin = Join-Path $mcpHome 'daemon'
-        $rt = Join-Path (Join-Path $bin 'runtimes') 'message-mcp'
-        $null = New-Item -ItemType Directory -Force -Path $rt
-        [System.IO.File]::WriteAllText((Join-Path $rt 'message-mcp.exe'), 'x')
-        $dirs = Get-RuntimeDirsFor (Join-Path $bin 'sealgate-stdiod.exe')
-        Assert ($dirs -contains $rt) "runtimes dirs: $($dirs -join ', ')"
-        Assert ((Find-McpOnPath (@() + $dirs)) -eq (Join-Path $rt 'message-mcp.exe')) 'not found in runtimes'
-        $onPath = Join-Path $mcpHome 'onpath'
-        $null = New-Item -ItemType Directory -Force -Path $onPath
-        [System.IO.File]::WriteAllText((Join-Path $onPath 'message-mcp.exe'), 'x')
-        Assert ((Find-McpOnPath (@($onPath) + $dirs)) -eq (Join-Path $onPath 'message-mcp.exe')) 'PATH does not win over runtimes'
-    }
-    Check 'the minimum daemon version is the first one that searches runtimes\message-mcp' {
-        Assert ($script:MIN_STDIOD_VERSION -eq '0.6.29') $script:MIN_STDIOD_VERSION
-        $savedV = ${function:Get-StdiodInstalledVersion}; $savedO = ${function:Get-StdiodOwner}
-        try {
-            ${function:Get-StdiodOwner} = { return 'oneliner' }
-            ${function:Get-StdiodInstalledVersion} = { return '0.6.28' }
-            $out = (Test-StdiodFindsMcp 6>&1 | ForEach-Object { "$_" }) -join "`n"
-            Assert ($out -match 'False') "0.6.28 accepted: $out"
-            Assert ($out -match 'needs 0\.6\.29 or newer') $out
-            Assert ($out -match 'action: update it once 0\.6\.29 is released') $out
-            ${function:Get-StdiodInstalledVersion} = { return '0.6.29' }
-            Assert (Test-StdiodFindsMcp) '0.6.29 refused'
-        } finally { ${function:Get-StdiodInstalledVersion} = $savedV; ${function:Get-StdiodOwner} = $savedO }
-    }
+
     # A 409 from 'server add': this device's own pending request is withdrawn
     # and the add retried under the same name; a name held elsewhere falls
     # back to <name>-<uid3>. sealgate-stdiod is replaced by a stand-in that
     # answers from $answers and records each call.
-    function Invoke-Submit409([scriptblock]$Answer) {
+    function Invoke-Submit409([scriptblock]$Answer, [bool]$Registered = $false) {
         $saved409 = @{
             Native = ${function:Invoke-Native}; Suffix = ${function:Get-StdiodUidSuffix}
-            Reg = ${function:Test-ServerRegistered}; Prof = ${function:Get-ProfileArgs}
+            Reg = ${function:Test-ServerRegistered}
         }
         $script:SETTLE_WAIT = 0
         $script:calls409 = New-Object System.Collections.Generic.List[string]
         $script:answer409 = $Answer
+        $script:registered409 = $Registered
         try {
             ${function:Invoke-Native} = { param([string]$File, [string[]]$ArgList)
                 $line = $ArgList -join ' '
@@ -574,18 +571,18 @@ try {
                 return $a[1]
             }
             ${function:Get-StdiodUidSuffix} = { return 'u42' }
-            ${function:Test-ServerRegistered} = { return $false }
-            ${function:Get-ProfileArgs} = { return @() }
+            ${function:Test-ServerRegistered} = { param([string]$Name) return ($script:registered409 -and $Name -eq 'messages') }
             $script:SERVER_NAME = 'messages'
             $script:DRY_RUN = $false
             $host409 = Submit-MessagesServer 6>&1 | ForEach-Object { "$_" }
             return @{ Calls = @($script:calls409); Out = ($host409 -join "`n"); Name = $script:SERVER_NAME }
         } finally {
             ${function:Invoke-Native} = $saved409.Native; ${function:Get-StdiodUidSuffix} = $saved409.Suffix
-            ${function:Test-ServerRegistered} = $saved409.Reg; ${function:Get-ProfileArgs} = $saved409.Prof
+            ${function:Test-ServerRegistered} = $saved409.Reg
             $script:SERVER_NAME = 'messages'
         }
     }
+    Use-Channel 'https://dashboard.sealgate.ai'
     Check 'a 409 on this device''s own pending request: withdrawn, resubmitted under the same name' {
         $script:added409 = 0
         $res = Invoke-Submit409 {
@@ -598,10 +595,13 @@ try {
             }
             return @(1, '')
         }
-        Assert (($res.Calls -join ' | ') -ceq 'server add messages --display-name Messages --command message-mcp | server remove messages | server add messages --display-name Messages --command message-mcp') ($res.Calls -join ' | ')
+        $add = Get-AddLine 'stable'
+        Assert (($res.Calls -join ' | ') -ceq "$add | server remove messages | $add") ($res.Calls -join ' | ')
         Assert ($res.Out -match "withdrew this device's pending request for 'messages'") $res.Out
+        Assert ($res.Out -match [regex]::Escape("submitting it again with 'npx -y $launcherUrl --channel stable'")) $res.Out
         Assert ($res.Name -eq 'messages') "name=$($res.Name)"
         Assert ($res.Out -notmatch 'HTTP 409') "the handled 409 was shown raw:`n$($res.Out)"
+        Assert ($res.Out -match [regex]::Escape("'messages' (npx -y $launcherUrl --channel stable) is registered")) $res.Out
         Assert ($script:SERVER_STATE -eq 'approved') "state=$($script:SERVER_STATE)"
     }
     Check 'a 409 while the backend still registers the device: the same name again, not renamed' {
@@ -622,6 +622,15 @@ try {
         Assert ($res.Out -notmatch 'held by another device') $res.Out
         Assert ($script:SERVER_STATE -eq 'approved') "state=$($script:SERVER_STATE)"
     }
+    Check 'an approved server is left alone; a channel override says it changes nothing' {
+        $script:MESSAGE_MCP_CHANNEL = 'demo'; $script:SUBMITTED = $false
+        try {
+            $res = Invoke-Submit409 { param($line) return @(1, 'unexpected') } $true
+        } finally { $script:MESSAGE_MCP_CHANNEL = '' }
+        Assert (-not (($res.Calls -join ' | ') -match 'server add')) ($res.Calls -join ' | ')
+        Assert ($res.Out -match 'MESSAGE_MCP_CHANNEL does not change an approved server') $res.Out
+        Assert (-not $script:SUBMITTED) 'reported as submitted'
+    }
     Check 'a 409 on a name held elsewhere: retried once as <name>-<uid3>' {
         $res = Invoke-Submit409 {
             param($line)
@@ -630,13 +639,66 @@ try {
             if ($line -like 'server add messages-u42 *') { return @(0, 'Submitted request 9 for approval') }
             return @(1, '')
         }
-        $tryOnce = 'server add messages --display-name Messages --command message-mcp | server remove messages'
-        Assert (($res.Calls -join ' | ') -ceq "$tryOnce | $tryOnce | $tryOnce | server add messages-u42 --display-name Messages --command message-mcp") ($res.Calls -join ' | ')
+        $tryOnce = "$(Get-AddLine 'stable') | server remove messages"
+        Assert (($res.Calls -join ' | ') -ceq "$tryOnce | $tryOnce | $tryOnce | $(Get-AddLine 'stable' 'messages-u42')") ($res.Calls -join ' | ')
         Assert ($res.Out -match "'messages' is held by another device or user on this backend; retrying as 'messages-u42'") $res.Out
         Assert ($res.Out -match 'may need an admin to approve it') $res.Out
         Assert ($res.Out -notmatch 'HTTP 409') "the handled 409 was shown raw:`n$($res.Out)"
         Assert ($script:SERVER_STATE -eq 'pending') "state=$($script:SERVER_STATE)"
     }
+
+    # Legacy installs: an earlier version put message-mcp.exe in the daemon's
+    # runtimes\message-mcp. Install leaves it (and the approved server) alone
+    # with a hint; uninstall removes it.
+    $oneExe = Join-Path (Join-Path (Join-Path $legacyHome 'Programs') 'sealgate-stdiod') 'sealgate-stdiod.exe'
+    $deskExe = Join-Path (Join-Path (Join-Path (Join-Path $legacyHome 'SealGate') 'resources') 'bin') 'sealgate-stdiod.exe'
+    $script:STDIOD_EXE = $oneExe
+    ${function:Get-StdiodActiveExe} = { return $deskExe }.GetNewClosure()
+    Check 'legacy folder: <exe dir>\runtimes\message-mcp, or resources\runtimes\message-mcp for the desktop app' {
+        $one = Split-Path -Parent $oneExe
+        Assert ((Get-LegacyMcpDirFor $oneExe) -eq (Join-Path $one 'runtimes\message-mcp')) "one-liner layout: $(Get-LegacyMcpDirFor $oneExe)"
+        $res = Split-Path -Parent (Split-Path -Parent $deskExe)
+        Assert ((Get-LegacyMcpDirFor $deskExe) -eq (Join-Path $res 'runtimes\message-mcp')) "desktop layout: $(Get-LegacyMcpDirFor $deskExe)"
+    }
+    Check 'legacy folders: only those that exist, each once' {
+        Assert ((Get-LegacyMcpDirs).Count -eq 0) "found: $((Get-LegacyMcpDirs) -join ', ')"
+        $null = New-Item -ItemType Directory -Force -Path (Get-LegacyMcpDirFor $oneExe)
+        [System.IO.File]::WriteAllText((Join-Path (Get-LegacyMcpDirFor $oneExe) 'message-mcp.exe'), 'x')
+        $d = @(Get-LegacyMcpDirs)
+        Assert ($d.Count -eq 1 -and $d[0] -eq (Get-LegacyMcpDirFor $oneExe)) "found: $($d -join ', ')"
+        $null = New-Item -ItemType Directory -Force -Path (Get-LegacyMcpDirFor $deskExe)
+        Assert ((Get-LegacyMcpDirs).Count -eq 2) "found: $((Get-LegacyMcpDirs) -join ', ')"
+    }
+    Check 'install leaves an approved server alone and prints how to move it to the launcher' {
+        $res = Invoke-Submit409 { param($line) return @(1, 'unexpected') } $true
+        Assert ($res.Calls.Count -eq 0) "calls: $($res.Calls -join ' | ')"
+        Assert ($res.Out -match "server 'messages' is already approved") $res.Out
+        $hints = @($res.Out -split "`n" | Where-Object { $_ -match 'remove the server in the dashboard, then re-run' })
+        Assert ($hints.Count -eq 1) "hint lines: $($hints.Count)`n$($res.Out)"
+        Assert ($hints[0] -match [regex]::Escape("npx -y $launcherUrl --channel stable")) $hints[0]
+        Assert ((Get-LegacyMcpDirs).Count -eq 2) 'install removed a legacy folder'
+    }
+    Check 'status/doctor name each legacy binary' {
+        $text = (Show-LegacyMcp 6>&1 | ForEach-Object { "$_" }) -join "`n"
+        Assert ($text -match [regex]::Escape("legacy message-mcp binary in $(Get-LegacyMcpDirFor $oneExe)")) $text
+        Assert ($text -match [regex]::Escape("legacy message-mcp binary in $(Get-LegacyMcpDirFor $deskExe)")) $text
+    }
+    Check 'uninstall removes the legacy folders (a dry run only names them)' {
+        $dirs = Get-LegacyMcpDirs
+        $script:DRY_RUN = $true
+        try { $text = (Remove-LegacyMcpFiles $dirs $false 6>&1 | ForEach-Object { "$_" }) -join "`n" } finally { $script:DRY_RUN = $false }
+        Assert ($text -match 'would remove') $text
+        Assert ((Get-LegacyMcpDirs).Count -eq 2) 'the dry run removed a folder'
+        $ok = Remove-LegacyMcpFiles $dirs $false 6>$null
+        Assert ($ok -eq $true) "result: $ok"
+        Assert ((Get-LegacyMcpDirs).Count -eq 0) "left: $((Get-LegacyMcpDirs) -join ', ')"
+    }
+    Check 'without a legacy folder, an approved server gets no hint' {
+        $res = Invoke-Submit409 { param($line) return @(1, 'unexpected') } $true
+        Assert ($res.Out -match "server 'messages' is already approved") $res.Out
+        Assert ($res.Out -notmatch 'remove the server in the dashboard') $res.Out
+    }
+
     Check 'a state file is believed only while sealgate-stdiod still runs under its pid' {
         $savedPath = ${function:Get-StdiodStatePath}
         $savedName = ${function:Get-ProcessNameById}
@@ -674,16 +736,21 @@ try {
         $script:SG_PROFILE = ''
     }
 } finally {
-    $script:MCP_DIR = $saved.Dir; $script:MCP_EXE = $saved.Exe; $script:MCP_VERSION_FILE = $saved.Ver
-    Use-McpTag ''
-    Remove-Item -Path $mcpHome -Recurse -Force -ErrorAction SilentlyContinue
+    ${function:Get-ProfileArgs} = $savedFns.Prof
+    ${function:Get-StdiodActiveExe} = $savedFns.Active
+    ${function:Get-StdiodSavedBackend} = $savedFns.Saved
+    $script:STDIOD_EXE = $savedExe
+    $script:SG_BACKEND_SET = $false
+    $script:SG_BACKEND = 'https://dashboard.sealgate.ai'
+    $script:MESSAGE_MCP_CHANNEL = ''
+    Resolve-McpChannel
+    Remove-Item -Path $legacyHome -Recurse -Force -ErrorAction SilentlyContinue
 }
 
 if (-not $onWindows) {
-    Remove-Item -Path $rel -Recurse -Force -ErrorAction SilentlyContinue
     if ($sandbox) { Remove-Item -Path $sandbox -Recurse -Force -ErrorAction SilentlyContinue }
     Write-Host ''
-    Write-Host 'sections 5 and 6 need Windows (Scheduled Task, the real daemon exe): skipped'
+    Write-Host 'sections 5 and 6 need Windows (Scheduled Task, the real daemon exe, Node''s Windows zip): skipped'
     Write-Host ''
     Write-Host "passed: $passes  failed: $($failures.Count)"
     if ($failures.Count -gt 0) {
@@ -696,114 +763,96 @@ if (-not $onWindows) {
 Write-Host ''
 Write-Host '== 5. real dependency install'
 $installDir = Join-Path $env:LOCALAPPDATA 'Programs\sealgate-stdiod'
-$mcpDir = Join-Path $installDir 'runtimes\message-mcp'
-# Child runs (Run) read these; this process has them set already.
-$env:MESSAGE_MCP_DOWNLOAD_BASE = $relUrl
-$env:MESSAGE_MCP_TAG = 'v0.0.1'
-$script:MESSAGE_MCP_DOWNLOAD_BASE = $relUrl
-Use-McpTag 'v0.0.1'
+$nodeDir = Join-Path $installDir 'runtimes\node'
+$legacyDir = Join-Path $installDir 'runtimes\message-mcp'
 
-Check 'Ensure-Deps downloads and verifies sealgate-stdiod and message-mcp, and no Node' {
+Check 'Ensure-Deps downloads and verifies Node and sealgate-stdiod, and no message-mcp' {
+    # Hosted runners ship Node, and a system npx wins over a download (as in
+    # install-beeper.ps1). Hide it from this process so the real download
+    # path runs, which is the one a fresh Windows box takes.
+    $env:Path = (($env:Path -split ';') | Where-Object { $_ -and -not (Test-Path (Join-Path $_ 'npx.cmd')) }) -join ';'
+    Assert (-not (Test-Command 'npx.cmd')) 'could not hide the runner Node from PATH'
     Ensure-Deps
     Assert (Test-Path (Join-Path $installDir 'sealgate-stdiod.exe')) 'sealgate-stdiod.exe missing'
-    Assert (Test-Path (Join-Path $mcpDir 'message-mcp.exe')) 'message-mcp.exe missing'
-    Assert (-not (Test-Path (Join-Path $installDir 'runtimes\node'))) 'Node was installed'
+    Assert (Test-Path (Join-Path $nodeDir 'npx.cmd')) 'runtimes\node\npx.cmd missing'
+    Assert (Test-Path (Join-Path $nodeDir 'node.exe')) 'runtimes\node\node.exe missing'
+    Assert (-not (Test-Path $legacyDir)) 'message-mcp was downloaded'
 }
 Check 'installed binaries run' {
     $v = Invoke-Native (Join-Path $installDir 'sealgate-stdiod.exe') @('--version')
     Assert ($script:LastRc -eq 0 -and $v -match 'sealgate-stdiod') "rc=$($script:LastRc) out=$v"
     Write-Host "       $v"
-    $m = Invoke-Native (Join-Path $mcpDir 'message-mcp.exe') @('--version')
-    Assert ($script:LastRc -eq 0 -and $m -match '^message-mcp 0\.0\.1') "rc=$($script:LastRc) out=$m"
+    $n = Invoke-Native (Join-Path $nodeDir 'node.exe') @('--version')
+    Assert ($script:LastRc -eq 0 -and $n -match '^v\d+') "rc=$($script:LastRc) out=$n"
+    Write-Host "       node $n"
+    $x = Invoke-Native 'cmd.exe' @('/d', '/s', '/c', "`"`"$nodeDir\npx.cmd`" --version`"")
+    Assert ($script:LastRc -eq 0 -and $x -match '^\d+\.') "rc=$($script:LastRc) out=$x"
+    Write-Host "       npx $x"
 }
-Check 'the daemon dir is on the persisted user PATH; message-mcp''s runtimes folder is not' {
+Check 'both dirs are on the persisted user PATH and resolvable in this process' {
     $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment')
     $raw = [string]$key.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
     $key.Close()
-    Assert (($raw -split ';') -contains $installDir) "user PATH lacks $installDir : $raw"
-    Assert (-not (Test-UserPathHas $mcpDir)) "user PATH lists $mcpDir : $raw"
+    $entries = $raw -split ';'
+    Assert ($entries -contains $installDir) "user PATH lacks $installDir : $raw"
+    Assert ($entries -contains $nodeDir) "user PATH lacks runtimes\node : $raw"
     Assert (Test-Command 'sealgate-stdiod') 'sealgate-stdiod not resolvable'
+    Assert (Test-Command 'npx.cmd') 'npx.cmd not resolvable'
 }
 Check 'Ensure-Deps is idempotent (second run downloads nothing)' {
     $s1 = (Get-Item (Join-Path $installDir 'sealgate-stdiod.exe')).LastWriteTimeUtc
-    $m1 = (Get-Item (Join-Path $mcpDir 'message-mcp.exe')).LastWriteTimeUtc
+    $n1 = (Get-Item (Join-Path $nodeDir 'node.exe')).LastWriteTimeUtc
     Ensure-Deps
     Assert ((Get-Item (Join-Path $installDir 'sealgate-stdiod.exe')).LastWriteTimeUtc -eq $s1) 'sealgate-stdiod was re-downloaded'
-    Assert ((Get-Item (Join-Path $mcpDir 'message-mcp.exe')).LastWriteTimeUtc -eq $m1) 'message-mcp was re-downloaded'
+    Assert ((Get-Item (Join-Path $nodeDir 'node.exe')).LastWriteTimeUtc -eq $n1) 'Node was re-downloaded'
 }
-Check 'update --check: both current right after install, exit 0' {
+Check 'update --check: current right after install, exit 0, the daemon only' {
     $r = Run @('update', '--check', '--json')
     Assert ($r.Rc -eq 0) "rc=$($r.Rc) out=$($r.Out)"
-    $j = ($r.Out -split "`n" | Where-Object { $_ -like '{*' } | Select-Object -First 1) | ConvertFrom-Json
+    $j = Get-JsonLine $r.Out
     Assert (-not $j.update_available) $r.Out
     Assert ($j.stdiod.owner -eq 'oneliner') $r.Out
-    Assert ($j.message_mcp.installed -eq '0.0.1' -and $j.message_mcp.latest -eq '0.0.1') $r.Out
-}
-Check 'update --check: a newer message-mcp is an update, exit 10' {
-    $r = Run @('update', '--check', '--json', '--mcp-tag', 'v0.0.2')
-    Assert ($r.Rc -eq 10) "rc=$($r.Rc) out=$($r.Out)"
-    Assert ($r.Out -match '"message_mcp":\{[^}]*"update_available":true') $r.Out
-    Assert ($r.Out -match 'update available: message-mcp 0\.0\.1 -> 0\.0\.2') $r.Out
+    Assert ($j.message_mcp.self_updating -eq $true) "message_mcp is not marked self-updating: $($r.Out)"
+    Assert ($j.message_mcp.channel -eq 'stable') "message_mcp channel: $($r.Out)"
+    Assert ($r.Out -match 'message-mcp updates itself') $r.Out
 }
 Check 'update --check: a newer daemon is an update, exit 10' {
     $r = Run @('update', '--check', '--json', '--stdiod-tag', 'v99.0.0')
     Assert ($r.Rc -eq 10) "rc=$($r.Rc) out=$($r.Out)"
     Assert ($r.Out -match '"stdiod":\{[^}]*"update_available":true') $r.Out
 }
-Check 'update never downgrades either one' {
-    $r = Run @('update', '--check', '--json', '--stdiod-tag', 'v0.0.1', '--mcp-tag', 'v0.0.0')
+Check 'update never downgrades' {
+    $r = Run @('update', '--check', '--json', '--stdiod-tag', 'v0.0.1')
     Assert ($r.Rc -eq 0) "rc=$($r.Rc) out=$($r.Out)"
-    $j = ($r.Out -split "`n" | Where-Object { $_ -like '{*' } | Select-Object -First 1) | ConvertFrom-Json
-    Assert (-not $j.update_available -and -not $j.stdiod.update_available -and -not $j.message_mcp.update_available) $r.Out
-    Assert ($r.Out -match 'message-mcp 0\.0\.1 is newer than the newest release \(0\.0\.0\); left as is') $r.Out
+    $j = Get-JsonLine $r.Out
+    Assert (-not $j.update_available -and -not $j.stdiod.update_available) $r.Out
 }
-Check 'update moves message-mcp to the newer release (no task yet: nothing to restart)' {
-    $r = Run @('update', '--mcp-tag', 'v0.0.2')
-    Assert ($r.Rc -eq 0) "rc=$($r.Rc) out=$($r.Out)"
-    Assert ((Get-Content -Raw (Join-Path $mcpDir 'VERSION')).Trim() -eq '0.0.2') (Get-Content -Raw (Join-Path $mcpDir 'VERSION'))
-    $m = Invoke-Native (Join-Path $mcpDir 'message-mcp.exe') @('--version')
-    Assert ($m -match '^message-mcp 0\.0\.2') $m
-    Assert ($r.Out -match 'no Scheduled Task yet') $r.Out
-}
-Check 'update refuses a bad checksum and keeps the installed message-mcp' {
-    $r = Run @('update', '--mcp-tag', 'v0.0.3')
-    Assert ($r.Rc -eq 1) "rc=$($r.Rc) out=$($r.Out)"
-    Assert ($r.Out -match 'checksum mismatch') $r.Out
-    Assert ((Get-Content -Raw (Join-Path $mcpDir 'VERSION')).Trim() -eq '0.0.2') 'VERSION changed'
-}
-$env:MESSAGE_MCP_TAG = 'v0.0.2'
-Use-McpTag 'v0.0.2'
 Check 'sealgate-stdiod install refuses without a credential (no task registered)' {
     $out = Invoke-Native 'sealgate-stdiod' @('install')
     Assert ($script:LastRc -ne 0) "install unexpectedly succeeded: $out"
     $null = Invoke-Native 'schtasks' @('/query', '/tn', 'SealGate stdiod')
     Assert ($script:LastRc -ne 0) 'a SealGate stdiod task exists'
 }
-Check 'doctor without a credential: exit 1, names install, reports message-mcp' {
+Check 'doctor without a credential: exit 1, names install, reports npx and the launch' {
     Assert ((Get-StdiodCredentialState) -eq 'absent') "state=$(Get-StdiodCredentialState)"
     $r = Run @('doctor')
     Assert ($r.Rc -eq 1) "rc=$($r.Rc)"
     Assert ($r.Out -match 'not authorized') $r.Out
-    Assert ($r.Out -match 'message-mcp 0\.0\.2 at ') $r.Out
+    Assert ($r.Out -match '\+ npx\.cmd') $r.Out
+    Assert ($r.Out -match [regex]::Escape("Messages launch: npx -y $launcherUrl --channel stable")) $r.Out
     Assert ($r.Out -match 'no Scheduled Task installed') $r.Out
     if ($r.Out -match $beeperOnly) { throw "Beeper text in doctor: $($matches[0])" }
 }
-Check 'status shows the installed message-mcp and where the bare command resolves' {
+Check 'status reports npx, the launch, and a legacy binary when one is there' {
     $r = Run @('status')
-    Assert ($r.Out -match 'message-mcp 0\.0\.2 at ') $r.Out
-    Assert ($r.Out -match [regex]::Escape("'message-mcp' resolves to $(Join-Path $mcpDir 'message-mcp.exe')")) $r.Out
-}
-Check 'the daemon search list is flat: PATH folders, then runtimes' {
-    $script:MCP_HOST_EXE = Join-Path $installDir 'sealgate-stdiod.exe'
-    $dirs = Get-DaemonSearchDirs
-    Assert ($dirs.Count -gt 1) "only $($dirs.Count) entry: [$($dirs -join '|')]"
-    Assert (-not ($dirs | Where-Object { $_ -match ' [A-Za-z]:\\' })) "a nested list was joined into one entry: [$($dirs -join '|')]"
-    Assert ($dirs[-1] -ieq $mcpDir) "the runtimes folder is not last: [$($dirs -join '|')]"
-}
-Check 'the daemon resolves the bare command to the runtimes folder' {
-    $script:MCP_HOST_EXE = Join-Path $installDir 'sealgate-stdiod.exe'
-    $hit = Find-McpOnPath (Get-DaemonSearchDirs)
-    Assert ($hit -ieq (Join-Path $mcpDir 'message-mcp.exe')) "resolves to [$hit]"
+    Assert ($r.Out -match 'npx: .*npx\.cmd') $r.Out
+    Assert ($r.Out -match [regex]::Escape("Messages launch: npx -y $launcherUrl --channel stable")) $r.Out
+    Assert ($r.Out -notmatch 'legacy message-mcp binary') $r.Out
+    # What an earlier version of this script left; kept for section 6.
+    $null = New-Item -ItemType Directory -Force -Path $legacyDir
+    [System.IO.File]::WriteAllText((Join-Path $legacyDir 'message-mcp.exe'), 'x')
+    $r = Run @('status')
+    Assert ($r.Out -match [regex]::Escape("legacy message-mcp binary in $legacyDir")) $r.Out
 }
 Check 'an earlier version''s folder and user PATH entry are removed' {
     $old = Join-Path $env:LOCALAPPDATA 'Programs\sealgate-message-mcp'
@@ -814,30 +863,6 @@ Check 'an earlier version''s folder and user PATH entry are removed' {
     Remove-OldMcpLayout
     Assert (-not (Test-UserPathHas $old)) "user PATH still lists $old"
     Assert (-not (Test-Path $old)) "$old still there"
-}
-Check 'doctor warns when another message-mcp comes first on PATH' {
-    $other = New-TestDir
-    try {
-        Copy-Item (Join-Path $mcpDir 'message-mcp.exe') (Join-Path $other 'message-mcp.exe')
-        Add-UserPath $other
-        $r = Run @('doctor')
-        Assert ($r.Out -match [regex]::Escape("'message-mcp' resolves to $(Join-Path $other 'message-mcp.exe'), which the daemon finds before")) $r.Out
-    } finally {
-        Remove-UserPath $other
-        Remove-Item $other -Recurse -Force -ErrorAction SilentlyContinue
-    }
-    $r = Run @('doctor')
-    Assert ($r.Out -match [regex]::Escape("'message-mcp' resolves to $(Join-Path $mcpDir 'message-mcp.exe')")) "not back to ours: $($r.Out)"
-}
-Check 'the agent skill step is skipped with a note when there is no npx' {
-    $savedPath = $env:Path
-    try {
-        $env:Path = (($env:Path -split ';') | Where-Object { $_ -and -not (Test-Path (Join-Path $_ 'npx.cmd')) -and -not (Test-Path (Join-Path $_ 'npx')) }) -join ';'
-        $out = Ensure-AgentSkill 6>&1 | ForEach-Object { "$_" }
-        $text = $out -join "`n"
-        Assert ($text -match 'Node is not installed') $text
-        Assert ($text -match 'sealgate-stdiod setup install-skills') $text
-    } finally { $env:Path = $savedPath }
 }
 
 Write-Host ''
@@ -871,7 +896,7 @@ device_id = "ci-runner-device"
     foreach ($needle in @(
             'using the backend this device is authorized to: https://127.0.0.1:9',
             'could not verify the saved credential',
-            'message-mcp 0.0.2 is current',
+            'npx and sealgate-stdiod present',
             'daemon installed and supervised',
             'has not connected yet',
             "not registering the 'messages' server",
@@ -881,11 +906,10 @@ device_id = "ci-runner-device"
     }
     if ($r.Out -match $beeperOnly) { throw "Beeper text in install: $($matches[0])" }
     Assert (Test-Task) "task '$taskName' not registered"
-    Assert (Test-Path (Join-Path $mcpDir 'message-mcp.exe')) "message-mcp.exe not in $mcpDir after install"
-    Assert (-not (Test-UserPathHas $mcpDir)) "install put $mcpDir on the user PATH"
+    Assert (Test-Path (Join-Path $legacyDir 'message-mcp.exe')) 'install removed the legacy binary'
 }
 
-Check 'the server add call is the bare marketplace launch' {
+Check 'the server add call is the launcher launch, verbatim' {
     # A stand-in sealgate-stdiod first on PATH records the call the connected
     # path makes (the stub backend never connects, so install stops before it).
     $shim = New-TestDir
@@ -895,13 +919,18 @@ Check 'the server add call is the bare marketplace launch' {
         $env:Path = "$shim;$env:Path"
         $script:PROFILE_OK = $false; $script:SG_PROFILE = ''; $script:SG_PROFILE_WANTED = $null
         $script:SERVER_NAME = 'messages'
-        Submit-MessagesServer
-        $calls = @(Get-Content (Join-Path $shim 'calls.log') | ForEach-Object { $_.Trim() })
-        $add = @($calls | Where-Object { $_ -match '\bserver add\b' })
-        Assert ($add.Count -eq 1) "server add calls: $($calls -join ' | ')"
-        Assert ($add[0] -cmatch '(^|\s)server add messages --display-name Messages --command message-mcp$') "recorded: $($add[0])"
+        foreach ($ch in @('stable', 'demo')) {
+            Remove-Item (Join-Path $shim 'calls.log') -Force -ErrorAction SilentlyContinue
+            $script:MCP_CHANNEL = $ch
+            Submit-MessagesServer
+            $calls = @(Get-Content (Join-Path $shim 'calls.log') | ForEach-Object { $_.Trim() })
+            $add = @($calls | Where-Object { $_ -match '\bserver add\b' })
+            Assert ($add.Count -eq 1) "server add calls: $($calls -join ' | ')"
+            Assert ($add[0] -cmatch ('(^|\s)' + [regex]::Escape((Get-AddLine $ch)) + '$')) "recorded: $($add[0])"
+        }
     } finally {
         $env:Path = $savedPath
+        $script:MCP_CHANNEL = 'stable'
         $script:PROFILE_OK = $false; $script:SG_PROFILE = ''; $script:SG_PROFILE_WANTED = $null
         Remove-Item $shim -Recurse -Force -ErrorAction SilentlyContinue
     }
@@ -916,7 +945,7 @@ if ($mine.Count -ne 1) {
     Check 'install wrote its own stdiod install record' { throw "records: $($mine.Name -join ', ')" }
 } else {
     $profileName = ([System.IO.Path]::GetFileNameWithoutExtension($mine[0].Name)) -replace '^messages-', ''
-    Check 'uninstall with another install on the daemon: task kept, message-mcp removed' {
+    Check 'uninstall with another install on the daemon: task kept, legacy binary removed' {
         # What install-beeper.ps1 leaves for the same profile.
         $other = Join-Path $records "oneliner-$profileName.json"
         $rec = [ordered]@{ id = "oneliner-$profileName"; profile = $profileName; bin = (Join-Path $installDir 'sealgate-stdiod.exe') }
@@ -927,22 +956,26 @@ if ($mine.Count -ne 1) {
             Assert ($r.Rc -eq 0) "rc=$($r.Rc) out=$($r.Out)"
             Assert (Test-Task) 'the task was removed though another install uses it'
             Assert ($r.Out -match "kept the daemon running for: oneliner-$profileName") $r.Out
-            Assert (-not (Test-Path $mcpDir)) "$mcpDir still there"
+            Assert ($r.Out -match [regex]::Escape("removed $legacyDir")) $r.Out
+            Assert (-not (Test-Path $legacyDir)) "$legacyDir still there"
+            Assert (Test-Path (Join-Path $nodeDir 'npx.cmd')) 'uninstall removed Node, which other installs use'
             Assert (-not (Test-Path $mine[0].FullName)) 'this script''s install record is still there'
             Assert (Test-Path $other) 'the other install''s record was removed'
         } finally {
             Remove-Item $other -Force -ErrorAction SilentlyContinue
         }
     }
-    Check 'uninstall as the last install: the task goes' {
+    Check 'uninstall as the last install: the task goes, and a legacy binary with it' {
         # Put this script's part back, then remove it with nothing else left.
         $env:CONNECT_WAIT = '5'
         try { $null = Run @('install', '--no-open', '--no-skills') } finally { Remove-Item Env:CONNECT_WAIT -ErrorAction SilentlyContinue }
         Assert (Test-Task) 'reinstall did not register the task'
+        $null = New-Item -ItemType Directory -Force -Path $legacyDir
+        [System.IO.File]::WriteAllText((Join-Path $legacyDir 'message-mcp.exe'), 'x')
         $r = Run @('uninstall', '--yes')
         Assert ($r.Rc -eq 0) "rc=$($r.Rc) out=$($r.Out)"
         Assert (-not (Test-Task)) 'the task is still registered'
-        Assert (-not (Test-Path $mcpDir)) "$mcpDir still there"
+        Assert (-not (Test-Path $legacyDir)) "$legacyDir still there"
     }
 }
 Check 'uninstall --purge refuses non-interactively without --yes, and deletes the data with it' {
@@ -960,8 +993,6 @@ Check 'uninstall --purge refuses non-interactively without --yes, and deletes th
     Assert (-not (Test-Path $data)) 'data still there after --purge --yes'
 }
 $null = Invoke-Native 'sealgate-stdiod' @('uninstall')
-Remove-Item Env:MESSAGE_MCP_DOWNLOAD_BASE, Env:MESSAGE_MCP_TAG -ErrorAction SilentlyContinue
-Remove-Item -Path $rel -Recurse -Force -ErrorAction SilentlyContinue
 
 Write-Host ''
 Write-Host "passed: $passes  failed: $($failures.Count)"
