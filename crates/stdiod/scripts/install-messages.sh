@@ -600,11 +600,32 @@ stdiod_supervised_bin() {
       local plist="$HOME/Library/LaunchAgents/com.sealgate.stdiod.plist"
       [ -f "$plist" ] || return 0
       # The first <string> inside ProgramArguments is the binary, with the
-      # XML escapes a path can carry (&amp; and friends) decoded; &amp; last.
-      awk '/<key>ProgramArguments<\/key>/ { f = 1; next }
-           f && /<string>/ { sub(/.*<string>/, ""); sub(/<\/string>.*/, "")
-             gsub(/&lt;/, "<"); gsub(/&gt;/, ">"); gsub(/&quot;/, "\""); gsub(/&apos;/, "\047"); gsub(/&amp;/, "\\&")
-             print; exit }' "$plist"
+      # XML references a path can carry (&amp;, &#38;, &#x26; ...) decoded in
+      # one pass, so a decoded & is never read as the start of another.
+      awk 'function hexval(h,  i, v) {
+             v = 0; h = tolower(h)
+             for (i = 1; i <= length(h); i++) v = v * 16 + index("0123456789abcdef", substr(h, i, 1)) - 1
+             return v
+           }
+           function xmldecode(s,  out, i, j, ent) {
+             out = ""
+             while ((i = index(s, "&")) > 0) {
+               out = out substr(s, 1, i - 1); s = substr(s, i)
+               j = index(s, ";"); ent = (j > 0) ? substr(s, 2, j - 2) : ""
+               if (ent == "amp") out = out "&"
+               else if (ent == "lt") out = out "<"
+               else if (ent == "gt") out = out ">"
+               else if (ent == "quot") out = out "\""
+               else if (ent == "apos") out = out "\047"
+               else if (ent ~ /^#[0-9]+$/) out = out sprintf("%c", substr(ent, 2) + 0)
+               else if (ent ~ /^#[xX][0-9a-fA-F]+$/) out = out sprintf("%c", hexval(substr(ent, 3)))
+               else { out = out "&"; s = substr(s, 2); continue }
+               s = substr(s, j + 1)
+             }
+             return out s
+           }
+           /<key>ProgramArguments<\/key>/ { f = 1; next }
+           f && /<string>/ { sub(/.*<string>/, ""); sub(/<\/string>.*/, ""); print xmldecode($0); exit }' "$plist"
       ;;
     Linux)
       local unit="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/sealgate-stdiod.service"
@@ -1237,8 +1258,9 @@ stdiod_logged_in() {
   local f; f="$(stdiod_config)"
   # A browser sign-in saves client_access_token; the desktop app signs the
   # daemon in with an API key (api_key). Either one is a sign-in.
-  # An empty value is no credential (the daemon ignores one too).
-  [ -f "$f" ] && grep -qE '^[[:space:]]*(client_access_token|api_key)[[:space:]]*=[[:space:]]*"[^"]+"' "$f" 2>/dev/null
+  # An empty value is no credential (the daemon ignores one too). TOML keys
+  # are case-sensitive; a string is "basic" or 'literal'.
+  [ -f "$f" ] && grep -qE "^[[:space:]]*(client_access_token|api_key)[[:space:]]*=[[:space:]]*(\"[^\"]+\"|'[^']+')" "$f" 2>/dev/null
 }
 
 # Cached result of stdiod_credential_state. Cleared after a successful login so

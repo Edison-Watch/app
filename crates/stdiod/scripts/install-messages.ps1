@@ -1198,10 +1198,11 @@ function Get-StdiodStatePath {
 
 # A browser sign-in saves client_access_token; the desktop app signs the
 # daemon in with an API key (api_key). Either one is a sign-in; an empty value
-# is none (the daemon ignores one too).
+# is none (the daemon ignores one too). TOML keys are case-sensitive; a string
+# is "basic" or 'literal'.
 function Test-StdiodLoggedIn {
     $f = Get-StdiodConfigPath
-    return ((Test-Path $f) -and ((Get-Content -Path $f -Raw -ErrorAction SilentlyContinue) -match '(?m)^\s*(client_access_token|api_key)\s*=\s*"[^"]+"'))
+    return ((Test-Path $f) -and ((Get-Content -Path $f -Raw -ErrorAction SilentlyContinue) -cmatch '(?m)^\s*(client_access_token|api_key)\s*=\s*("[^"]+"|''[^'']+'')'))
 }
 
 # Real state of the saved credential: absent | live | dead | unknown. 'dead'

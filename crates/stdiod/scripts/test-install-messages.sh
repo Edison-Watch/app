@@ -416,7 +416,7 @@ chmod +x "$H/.local/bin/sealgate-stdiod"
 if [ "$(uname -s)" = Darwin ]; then
   mkdir -p "$H/Library/LaunchAgents"
   printf '<plist><dict><key>ProgramArguments</key><array>\n<string>%s</string>\n<string>run</string>\n</array></dict></plist>\n' \
-    "$(printf '%s' "$SUP_BIN" | sed 's/&/\&amp;/g')" >"$H/Library/LaunchAgents/com.sealgate.stdiod.plist"
+    "$(printf '%s' "$SUP_BIN" | sed 's/&/\&#38;/g')" >"$H/Library/LaunchAgents/com.sealgate.stdiod.plist"
 else
   mkdir -p "$H/.config/systemd/user"
   printf '[Service]\nExecStart="%s" run\n' "$SUP_BIN" >"$H/.config/systemd/user/sealgate-stdiod.service"
@@ -426,9 +426,9 @@ check "the supervisor unit's daemon wins over another copy on PATH (its path quo
   bash -c '[ "$1" -eq 0 ] && grep -q "^bin=$2" "$3" && ! grep -q "^bin=$4" "$3"' _ "$rc" "$SUP_BIN" "$LOG" "$H/.local/bin/sealgate-stdiod"
 
 H="$(new_home apikey)"
-printf 'backend_url = "https://sg.example"\napi_key = "x"\n' >"$H/.config/sealgate-stdiod/profiles/release/config.toml"
+printf "backend_url = \"https://sg.example\"\napi_key = 'x'\n" >"$H/.config/sealgate-stdiod/profiles/release/config.toml"
 out="$(SEALGATE_APP_PATHS= install_over "$H")"; rc=$?
-check "a device the app signed in with an API key is not signed in again" \
+check "a device the app signed in with an API key (a 'literal' TOML string) is not signed in again" \
   bash -c '[ "$1" -eq 0 ] && ! grep -q " login" "$2" && grep -qxF -- "$3" "$2"' _ "$rc" "$LOG" "$(add_line messages stable)"
 printf 'backend_url = "https://sg.example"\napi_key = ""\nclient_access_token = ""\n' >"$H/.config/sealgate-stdiod/profiles/release/config.toml"
 out="$(SEALGATE_APP_PATHS= install_over "$H")"

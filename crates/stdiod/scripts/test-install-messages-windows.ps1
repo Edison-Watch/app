@@ -495,11 +495,17 @@ try {
             $none = Test-StdiodLoggedIn
             Set-Content -Path $script:cfgFile -Value "backend_url = `"https://sg.example`"`napi_key = `"`"`nclient_access_token = `"`""
             $empty = Test-StdiodLoggedIn
+            Set-Content -Path $script:cfgFile -Value "backend_url = `"https://sg.example`"`napi_key = 'x'"
+            $literal = Test-StdiodLoggedIn
+            Set-Content -Path $script:cfgFile -Value "backend_url = `"https://sg.example`"`nAPI_KEY = `"x`""
+            $upper = Test-StdiodLoggedIn
         } finally { ${function:Get-StdiodConfigPath} = $savedCfg; Remove-Item -Recurse -Force $base }
         Assert $apiKey 'api_key not counted'
         Assert $browser 'client_access_token not counted'
         Assert (-not $none) 'a config with no credential counted'
         Assert (-not $empty) 'an empty api_key or token counted'
+        Assert $literal 'a literal-string api_key not counted'
+        Assert (-not $upper) 'API_KEY counted (TOML keys are case-sensitive)'
     }
     Check 'server add argv on a stable backend: npx and the launcher, channel stable' {
         Use-Channel 'https://dashboard.sealgate.ai'
