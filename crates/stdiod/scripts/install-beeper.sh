@@ -808,14 +808,18 @@ stdiod_supervised_bin() {
     Darwin)
       local plist="$HOME/Library/LaunchAgents/com.sealgate.stdiod.plist"
       [ -f "$plist" ] || return 0
-      # The first <string> inside ProgramArguments is the binary.
+      # The first <string> inside ProgramArguments is the binary, with the
+      # XML escapes a path can carry (&amp; and friends) decoded; &amp; last.
       awk '/<key>ProgramArguments<\/key>/ { f = 1; next }
-           f && /<string>/ { sub(/.*<string>/, ""); sub(/<\/string>.*/, ""); print; exit }' "$plist"
+           f && /<string>/ { sub(/.*<string>/, ""); sub(/<\/string>.*/, "")
+             gsub(/&lt;/, "<"); gsub(/&gt;/, ">"); gsub(/&quot;/, "\""); gsub(/&apos;/, "\047"); gsub(/&amp;/, "\\&")
+             print; exit }' "$plist"
       ;;
     Linux)
       local unit="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/sealgate-stdiod.service"
       [ -f "$unit" ] || return 0
-      sed -n 's/^ExecStart="\{0,1\}\([^" ]*\)"\{0,1\} .*/\1/p' "$unit" | head -n 1
+      # Quoted ("/path with spaces/sealgate-stdiod" run) or bare.
+      sed -n -e 's/^ExecStart="\([^"]*\)".*/\1/p' -e 't' -e 's/^ExecStart=\([^ ]*\).*/\1/p' "$unit" | head -n 1
       ;;
   esac
 }
@@ -837,8 +841,8 @@ stdiod_active_bin() {
 #   2. the first one on PATH
 #   3. the install records stdiod keeps (installs/*.json, the desktop app's
 #      first, then each profile's install-receipt.json)
-#   4. the desktop app: SealGate.app in /Applications or ~/Applications, or
-#      wherever Spotlight finds it (macOS); its stable copy (Linux)
+#   4. the desktop app: SealGate.app in /Applications or ~/Applications
+#      (macOS; Spotlight is asked later, see find_stdiod); its stable copy (Linux)
 #   5. this script's own (~/.local/bin) and a cargo build (~/.cargo/bin)
 # The desktop app keeps its daemon inside its bundle, never on PATH, so a
 # PATH-only lookup missed it: install then downloaded a second daemon, pointed
@@ -862,8 +866,6 @@ stdiod_candidates() {
         printf '%s\n' "$SEALGATE_APP_PATHS" | tr ':' '\n'
       else
         printf '%s\n' "/Applications/SealGate.app" "$HOME/Applications/SealGate.app"
-        command -v mdfind >/dev/null 2>&1 \
-          && mdfind "kMDItemCFBundleIdentifier == 'com.sealgate.desktop'" 2>/dev/null
       fi | while IFS= read -r app; do
         [ -n "$app" ] && printf '%s\n' "$app/Contents/Resources/bin/sealgate-stdiod"
       done
@@ -875,13 +877,26 @@ stdiod_candidates() {
   printf '%s\n' "$HOME/.local/bin/sealgate-stdiod" "$HOME/.cargo/bin/sealgate-stdiod"
 }
 
+# SealGate.app wherever Spotlight knows it (macOS; nothing when
+# SEALGATE_APP_PATHS is set, or without mdfind).
+stdiod_spotlight_candidates() {
+  [ "$(uname -s)" = Darwin ] && [ -z "${SEALGATE_APP_PATHS+set}" ] || return 0
+  command -v mdfind >/dev/null 2>&1 || return 0
+  mdfind "kMDItemCFBundleIdentifier == 'com.sealgate.desktop'" 2>/dev/null \
+    | while IFS= read -r app; do
+        [ -n "$app" ] && printf '%s\n' "$app/Contents/Resources/bin/sealgate-stdiod"
+      done
+}
+
 # The first candidate that is an executable file, or empty. Spotlight is only
-# asked when nothing earlier is there.
+# asked when none of the others is there, so most runs never wait on it.
 find_stdiod() {
-  local c
-  while IFS= read -r c; do
-    [ -n "$c" ] && [ -f "$c" ] && [ -x "$c" ] && { printf '%s' "$c"; return 0; }
-  done < <(stdiod_candidates)
+  local c list
+  for list in stdiod_candidates stdiod_spotlight_candidates; do
+    while IFS= read -r c; do
+      [ -n "$c" ] && [ -f "$c" ] && [ -x "$c" ] && { printf '%s' "$c"; return 0; }
+    done < <("$list")
+  done
   return 0
 }
 
@@ -1600,7 +1615,8 @@ stdiod_logged_in() {
   local f; f="$(stdiod_config)"
   # A browser sign-in saves client_access_token; the desktop app signs the
   # daemon in with an API key (api_key). Either one is a sign-in.
-  [ -f "$f" ] && grep -qE '^[[:space:]]*(client_access_token|api_key)[[:space:]]*=' "$f" 2>/dev/null
+  # An empty value is no credential (the daemon ignores one too).
+  [ -f "$f" ] && grep -qE '^[[:space:]]*(client_access_token|api_key)[[:space:]]*=[[:space:]]*"[^"]+"' "$f" 2>/dev/null
 }
 
 # Cached result of stdiod_credential_state. Cleared after a successful login so

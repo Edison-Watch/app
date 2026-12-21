@@ -407,7 +407,8 @@ check "a daemon named only by an install record is used" \
   bash -c '[ "$1" -eq 0 ] && grep -qx "bin=$2" "$3" && [ ! -e "$4/.local/bin/sealgate-stdiod" ]' _ "$rc" "$REC_BIN" "$LOG" "$H"
 
 H="$(new_home unit)"
-SUP_BIN="$H/supervised/sealgate-stdiod"
+# A path the unit has to quote (systemd) or escape (plist): a space and an &.
+SUP_BIN="$H/super vised & co/sealgate-stdiod"
 put_daemon_at "$H" "$SUP_BIN"
 # Another copy, on PATH, which says so if it runs.
 printf '#!/bin/sh\n[ -z "${STUB_LOG:-}" ] || echo "bin=$0" >>"$STUB_LOG"\nexec "%s" "$@"\n' "$STUB_SRC" >"$H/.local/bin/sealgate-stdiod"
@@ -415,13 +416,13 @@ chmod +x "$H/.local/bin/sealgate-stdiod"
 if [ "$(uname -s)" = Darwin ]; then
   mkdir -p "$H/Library/LaunchAgents"
   printf '<plist><dict><key>ProgramArguments</key><array>\n<string>%s</string>\n<string>run</string>\n</array></dict></plist>\n' \
-    "$SUP_BIN" >"$H/Library/LaunchAgents/com.sealgate.stdiod.plist"
+    "$(printf '%s' "$SUP_BIN" | sed 's/&/\&amp;/g')" >"$H/Library/LaunchAgents/com.sealgate.stdiod.plist"
 else
   mkdir -p "$H/.config/systemd/user"
   printf '[Service]\nExecStart="%s" run\n' "$SUP_BIN" >"$H/.config/systemd/user/sealgate-stdiod.service"
 fi
 out="$(SEALGATE_APP_PATHS= install_over "$H" --dry-run)"; rc=$?
-check "the supervisor unit's daemon wins over another copy on PATH" \
+check "the supervisor unit's daemon wins over another copy on PATH (its path quoted or escaped)" \
   bash -c '[ "$1" -eq 0 ] && grep -q "^bin=$2" "$3" && ! grep -q "^bin=$4" "$3"' _ "$rc" "$SUP_BIN" "$LOG" "$H/.local/bin/sealgate-stdiod"
 
 H="$(new_home apikey)"
@@ -429,6 +430,9 @@ printf 'backend_url = "https://sg.example"\napi_key = "x"\n' >"$H/.config/sealga
 out="$(SEALGATE_APP_PATHS= install_over "$H")"; rc=$?
 check "a device the app signed in with an API key is not signed in again" \
   bash -c '[ "$1" -eq 0 ] && ! grep -q " login" "$2" && grep -qxF -- "$3" "$2"' _ "$rc" "$LOG" "$(add_line messages stable)"
+printf 'backend_url = "https://sg.example"\napi_key = ""\nclient_access_token = ""\n' >"$H/.config/sealgate-stdiod/profiles/release/config.toml"
+out="$(SEALGATE_APP_PATHS= install_over "$H")"
+check "an empty api_key or token is no sign-in: the device is signed in" grep -q " login" "$LOG"
 
 H="$(new_home none no-node)"
 rm -f "$H/.local/bin/sealgate-stdiod"
