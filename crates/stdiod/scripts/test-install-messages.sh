@@ -102,7 +102,7 @@ check "a stray argument is rejected" bash -c '[ "$1" -ne 0 ] && grep -q "unexpec
 echo "== the registered launch (mcp-url --json)"
 URL="https://github.com/Edison-Watch/message-mcp/releases/latest/download/message-mcp-npm.tgz"
 launch_json() { piped "$SCRIPT" mcp-url --json "$@" | grep '^{'; }
-want_json() { printf '"command":"npx","args":\\["-y","%s","--channel","%s"\\],"channel":"%s"}$' "$URL" "$1" "$1"; }
+want_json() { printf '"command":"npx","args":\\["-y","%s","--channel","%s"\\],"channel":"%s","submitted":false}$' "$URL" "$1" "$1"; }
 check "the release backend runs the stable launcher" grep -q "$(want_json stable)" <<<"$(launch_json)"
 check "--demo runs the demo launcher" grep -q "$(want_json demo)" <<<"$(launch_json --demo)"
 check "any demo-* host counts as demo" grep -q "$(want_json demo)" <<<"$(launch_json --sg-backend https://demo-x.example)"
@@ -120,6 +120,11 @@ out="$(MESSAGE_MCP_CHANNEL=beta piped "$SCRIPT" mcp-url --json)"; rc=$?
 check "an invalid MESSAGE_MCP_CHANNEL is rejected" \
   bash -c '[ "$1" -ne 0 ] && grep -q "MESSAGE_MCP_CHANNEL must be .stable. or .demo., not .beta." <<<"$2"' _ "$rc" "$out"
 check "no binary path in the JSON any more" lacks '"message_mcp"' "$(launch_json)"
+check "mcp-url says the launch is what it would submit, not what runs" \
+  has 'is what this script submits; a server approved earlier keeps the launch it was approved with' "$(piped "$SCRIPT" mcp-url)"
+out="$(MESSAGE_MCP_CHANNEL=beta piped "$SCRIPT" uninstall --dry-run)"; rc=$?
+check "a bad MESSAGE_MCP_CHANNEL does not block uninstall" \
+  bash -c '[ "$1" -eq 0 ] && ! grep -q "MESSAGE_MCP_CHANNEL must be" <<<"$2"' _ "$rc" "$out"
 check "the human output shows the short launch" has '^launch:  npx ... --channel stable' "$(piped "$SCRIPT" mcp-url)"
 check "the server name defaults to 'messages'" \
   test "$(piped "$SCRIPT" mcp-url --json | json_field server)" = "messages"
@@ -264,6 +269,16 @@ fi
 H="$(new_home dry-node)"
 out="$(in_home "$H" install --dry-run --sg-backend https://sg.example)"
 check "with npx present, no Node install is offered" lacks 'Node.js' "$out"
+if [ -z "$SYS_NPX" ]; then
+  # npx this shell finds (nvm, volta...) but the daemon's PATH does not.
+  H="$(new_home shell-npx no-node)"
+  mkdir -p "$H/nvm/bin"; cp "$STUB_NPX" "$H/nvm/bin/npx"
+  out="$(HOME="$H" XDG_CONFIG_HOME="$H/.config" XDG_DATA_HOME="$H/.local/share" PATH="$H/nvm/bin:$BASE_PATH" \
+    MESSAGE_MCP_DAEMON_PATH="$H/.local/bin:/usr/bin:/bin" NO_COLOR=1 \
+    bash "$SCRIPT" install --dry-run --sg-backend https://sg.example </dev/null 2>&1)"
+  check "an npx the daemon cannot see does not count: Node is installed where it can" \
+    bash -c 'grep -q "npx at $2/nvm/bin/npx is not on the daemon.s PATH" <<<"$1" && grep -q "would download the official Node.js LTS build" <<<"$1"' _ "$out" "$H"
+fi
 
 order_ok() {
   awk '/would run: sealgate-stdiod setup install-skills --skip/ { skip = NR }
@@ -330,6 +345,17 @@ out="$(STUB_LOG="$LOG" STUB_CONNECT=1 STUB_SERVERS='[{"name":"messages"}]' \
 check "a re-run over an approved server submits nothing" \
   bash -c '[ "$1" -eq 0 ] && grep -q "already approved and bound to this device" <<<"$2" && ! grep -q "server add" "$3"' _ "$rc" "$out" "$LOG"
 check "and goes straight to linking an account" has "action: ask your agent to link an account" "$out"
+check "and does not claim the launch it would submit is the one that runs" \
+  has "a server approved earlier keeps the launch it was approved with" "$out"
+out="$(STUB_CONNECT=1 STUB_SERVERS='[{"name":"messages"}]' MESSAGE_MCP_CHANNEL=demo \
+  in_home "$H" install --sg-backend https://sg.example --stdiod-tag v0.6.23 --json)"
+check "a channel override says it does not change an approved server" \
+  has "MESSAGE_MCP_CHANNEL does not change an approved server" "$out"
+check "and the JSON says nothing was submitted" has '"channel":"demo","submitted":false}' "$out"
+: >"$LOG"
+out="$(STUB_LOG="$LOG" STUB_CONNECT=1 STUB_ADD_OUT='Registered messages (auto-approved)' \
+  in_home "$H" install --sg-backend https://sg.example --stdiod-tag v0.6.23 --json)"
+check "a launch this run submitted is reported as submitted" has '"submitted":true}' "$out"
 out="$(STUB_CONNECT= \
   in_home "$H" install --sg-backend https://sg.example --stdiod-tag v0.6.23)"; rc=$?
 check "no server is submitted before the daemon connects" \
@@ -424,9 +450,11 @@ check "doctor passes with npx on the daemon's PATH" \
 check "doctor says the launcher keeps message-mcp current" has 'the launcher downloads, verifies and updates it on every start' "$out"
 check "doctor has no binary version check" lacks 'message-mcp 0\.' "$out"
 check "doctor has no Beeper probe" bash -c '! grep -qi beeper <<<"$1"' _ "$out"
-out="$(DAEMON_PATH=/usr/bin:/bin STUB_STATUS=0 STUB_SERVERS='[{"name":"messages"}]' in_home "$H" doctor --sg-backend https://sg.example --stdiod-tag v0.6.23)"; rc=$?
-check "doctor fails when the daemon's PATH has no npx" \
-  bash -c '[ "$1" -ne 0 ] && grep -q "not on the daemon.s PATH" <<<"$2"' _ "$rc" "$out"
+if [ -z "$SYS_NPX" ]; then
+  out="$(DAEMON_PATH=/usr/bin:/bin STUB_STATUS=0 STUB_SERVERS='[{"name":"messages"}]' in_home "$H" doctor --sg-backend https://sg.example --stdiod-tag v0.6.23)"; rc=$?
+  check "doctor fails when the daemon's PATH has no npx" \
+    bash -c '[ "$1" -ne 0 ] && grep -q "not on the daemon.s PATH" <<<"$2"' _ "$rc" "$out"
+fi
 if [ -z "$SYS_NPX" ]; then
   H="$(new_home doc-nonode no-node)"
   out="$(STUB_STATUS=0 in_home "$H" status)"

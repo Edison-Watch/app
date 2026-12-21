@@ -238,6 +238,12 @@ Check 'mcp-url --json on the default backend: the stable launch' {
     Assert ($r.Rc -eq 0) "rc=$($r.Rc)"
     Assert-Launch (Get-JsonLine $r.Out) 'stable'
 }
+Check 'mcp-url reports the launch as what it would submit, not what runs' {
+    $j = Get-JsonLine (Run @('mcp-url', '--json')).Out
+    Assert ($j.submitted -eq $false) "submitted=$($j.submitted)"
+    $r = Run @('mcp-url')
+    Assert ($r.Out -match 'is what this script submits; a server approved earlier keeps the launch it was approved with') $r.Out
+}
 Check 'a <name>-demo.<domain> backend is a demo backend too' {
     $r = Run @('mcp-url', '--json', '--sg-backend', 'https://acme-demo.example.com')
     Assert-Launch (Get-JsonLine $r.Out) 'demo'
@@ -256,6 +262,12 @@ Check 'an invalid MESSAGE_MCP_CHANNEL exits 1 with a fix line' {
     Assert ($r.Rc -eq 1) "rc=$($r.Rc)"
     Assert ($r.Out -match "MESSAGE_MCP_CHANNEL must be 'stable' or 'demo', not 'beta'") $r.Out
     Assert ($r.Out -match 'fix:') 'no fix line'
+}
+Check 'a bad MESSAGE_MCP_CHANNEL does not block commands that never use it' {
+    $env:MESSAGE_MCP_CHANNEL = 'beta'
+    try { $r = Run @('help') } finally { Remove-Item Env:MESSAGE_MCP_CHANNEL }
+    Assert ($r.Rc -eq 0) "rc=$($r.Rc) out=$($r.Out)"
+    Assert ($r.Out -notmatch 'MESSAGE_MCP_CHANNEL must be') $r.Out
 }
 Check '--mcp-tag is refused: message-mcp updates itself through the launcher' {
     $r = Run @('install', '--mcp-tag', 'v0.3.0')
@@ -464,6 +476,30 @@ try {
             Assert ($died -eq "'npx' is not installed") "[$died]"
             Assert ($fix -match 'nodejs\.org' -and $fix -match '--install-deps') "fix: $fix"
         }
+        Check 'Node: an npx only on this session''s PATH does not count, the task cannot see it' {
+            # npx.cmd resolves for this session, but not on the machine/user
+            # PATH or in runtimes\node, which is all the Scheduled Task sees.
+            $savedFns = @{ Cmd = ${function:Test-Command}; Task = ${function:Find-TaskVisibleNpx} }
+            ${function:Test-Command} = { param([string]$Name) return ($Name -eq 'npx.cmd') }
+            ${function:Find-TaskVisibleNpx} = { return $null }
+            $script:DRY_RUN = $true
+            try { $text = (Ensure-Node 6>&1 | ForEach-Object { "$_" }) -join "`n" }
+            finally {
+                $script:DRY_RUN = $false
+                ${function:Test-Command} = $savedFns.Cmd; ${function:Find-TaskVisibleNpx} = $savedFns.Task
+            }
+            Assert ($text -match "is only on this session's PATH") $text
+            Assert ($text -match "would download the official Node\.js LTS zip") $text
+        }
+        Check 'Node: an npx.cmd in runtimes\node is one the task can run' {
+            $savedDir = $script:NODE_DIR
+            $script:NODE_DIR = Join-Path ([System.IO.Path]::GetTempPath()) ("mm-node-" + [guid]::NewGuid())
+            New-Item -ItemType Directory -Path $script:NODE_DIR | Out-Null
+            Set-Content -Path (Join-Path $script:NODE_DIR 'npx.cmd') -Value '@echo off'
+            try { $found = Find-TaskVisibleNpx }
+            finally { Remove-Item -Recurse -Force $script:NODE_DIR; $script:NODE_DIR = $savedDir }
+            Assert ($found -like '*npx.cmd') "found=$found"
+        }
         Check 'Node: --node-version pins the build, NODE_VERSION_FALLBACK is set' {
             $saved = $script:NODE_VERSION
             try {
@@ -552,6 +588,15 @@ try {
         Assert ($res.Name -eq 'messages') "name=$($res.Name)"
         Assert ($res.Out -notmatch 'held by another device') $res.Out
         Assert ($script:SERVER_STATE -eq 'approved') "state=$($script:SERVER_STATE)"
+    }
+    Check 'an approved server is left alone; a channel override says it changes nothing' {
+        $script:MESSAGE_MCP_CHANNEL = 'demo'; $script:SUBMITTED = $false
+        try {
+            $res = Invoke-Submit409 { param($line) return @(1, 'unexpected') } $true
+        } finally { $script:MESSAGE_MCP_CHANNEL = '' }
+        Assert (-not (($res.Calls -join ' | ') -match 'server add')) ($res.Calls -join ' | ')
+        Assert ($res.Out -match 'MESSAGE_MCP_CHANNEL does not change an approved server') $res.Out
+        Assert (-not $script:SUBMITTED) 'reported as submitted'
     }
     Check 'a 409 on a name held elsewhere: retried once as <name>-<uid3>' {
         $res = Invoke-Submit409 {

@@ -904,7 +904,14 @@ install_node_userspace() {
 # (--install-deps or --interactive to attempt, confirmed unless --yes; --dry-run
 # previews). Userspace download first; an existing Homebrew is only a fallback.
 ensure_node() {
-  command -v npx >/dev/null 2>&1 && return 0
+  # npx on this shell's PATH is not enough: the daemon starts the launcher
+  # with its own PATH (daemon_path), which has no ~/.nvm, ~/.volta, fnm or
+  # asdf shims. Only an npx the daemon finds counts; otherwise install the
+  # userspace Node into ~/.local/bin, which is on the daemon's PATH.
+  if command -v npx >/dev/null 2>&1; then
+    [ -n "$(daemon_resolves_npx)" ] && return 0
+    info "npx at $(command -v npx) is not on the daemon's PATH ($(daemon_path)); the daemon needs a Node of its own in ~/.local"
+  fi
   local fix="install Node from https://nodejs.org (userspace, no sudo), then re-run: $PROG install"
   if [ "$DRY_RUN" -eq 1 ]; then
     info "dep 'npx' missing; would download the official Node.js LTS build into ~/.local (userspace, no sudo)"
@@ -1489,6 +1496,9 @@ already_approved() {
   if legacy_message_mcp_present; then
     info "'$SERVER_NAME' was likely approved with the old launch (the 'message-mcp' binary at $(message_mcp_bin), which does not update itself); to move to the self-updating launcher, remove '$SERVER_NAME' in the dashboard (${SG_BACKEND}, Servers page), then re-run: $PROG install"
   fi
+  if [ -n "$MESSAGE_MCP_CHANNEL" ]; then
+    info "MESSAGE_MCP_CHANNEL does not change an approved server; remove '$SERVER_NAME' in the dashboard and re-run to submit it with --channel $MCP_CHANNEL"
+  fi
   SERVER_STATE=approved
 }
 # Show the CLI's answer, except a 409: this script handles that itself, and the
@@ -1518,6 +1528,10 @@ submit_one() {
 # What the submission left: approved (it runs now), pending (an admin approves
 # it first) or empty (nothing submitted). The closing step reads it.
 SERVER_STATE=""
+# 1 once this run submitted the launch. Otherwise (a server approved earlier,
+# or mcp-url) the launch print_result shows is the one this script would
+# submit, not necessarily the one the server runs: the list does not say.
+SUBMITTED=0
 submit_messages_server() {
   step "Submitting the message-mcp server ($(mcp_launch_short))"
   if [ "$DRY_RUN" -eq 1 ]; then
@@ -1587,6 +1601,7 @@ submit_messages_server() {
       "check 'sealgate-stdiod status' shows the daemon connected, then re-run: $PROG install"
   fi
   SERVER_NAME="$tried"
+  SUBMITTED=1
   if auto_approved "$ADD_OUT"; then
     SERVER_STATE=approved
     ok "'$SERVER_NAME' ($(mcp_launch_short)) is registered; no dashboard approval needed"
@@ -1608,9 +1623,11 @@ print_result() {
     local a args=""
     mcp_launch_args
     for a in "${MCP_ARGS[@]}"; do args="${args:+$args,}\"$(json_escape "$a")\""; done
-    printf '{"mcp_url":"%s","server":"%s","device_label":"%s","command":"%s","args":[%s],"channel":"%s"}\n' \
+    local submitted=false
+    [ "$SUBMITTED" -eq 1 ] && submitted=true
+    printf '{"mcp_url":"%s","server":"%s","device_label":"%s","command":"%s","args":[%s],"channel":"%s","submitted":%s}\n' \
       "$(json_escape "$mcp_url")" "$(json_escape "$SERVER_NAME")" "$(json_escape "$DEVICE_LABEL")" \
-      "$(json_escape "$MCP_COMMAND")" "$args" "$(json_escape "$MCP_CHANNEL")"
+      "$(json_escape "$MCP_COMMAND")" "$args" "$(json_escape "$MCP_CHANNEL")" "$submitted"
     return 0
   fi
   local b=$C_BOLD g=$C_GREEN d=$C_DIM r=$C_RESET
@@ -1618,7 +1635,11 @@ print_result() {
   printf '%smcp_url:%s %s%s%s\n' "$b" "$r" "$g" "$mcp_url" "$r"
   printf '%sserver:%s  %s (gateway prefix: %s_*)\n' "$b" "$r" "$SERVER_NAME" "$SERVER_NAME"
   printf '%sdevice:%s  %s (display label)\n' "$b" "$r" "$DEVICE_LABEL"
-  printf '%slaunch:%s  %s (message-mcp %s channel; updates itself)\n' "$b" "$r" "$(mcp_launch_short)" "$MCP_CHANNEL"
+  if [ "$SUBMITTED" -eq 1 ]; then
+    printf '%slaunch:%s  %s (message-mcp %s channel; updates itself)\n' "$b" "$r" "$(mcp_launch_short)" "$MCP_CHANNEL"
+  else
+    printf '%slaunch:%s  %s is what this script submits; a server approved earlier keeps the launch it was approved with\n' "$b" "$r" "$(mcp_launch_short)"
+  fi
   if [ -n "$SG_API_KEY" ]; then
     printf '\n%s# add to Claude Code (gateway auth uses your SealGate API key):%s\n' "$d" "$r"
     printf 'claude mcp add sealgate %s -t http -H "Authorization: Bearer %s" -s user\n' "$mcp_url" "$SG_API_KEY"
@@ -2272,9 +2293,15 @@ main() {
   # then match the daemon channel to whatever backend that settled on.
   resolve_backend
   resolve_stdiod_channel
-  resolve_mcp_channel
-  [ -z "${MESSAGE_MCP_TAG:-}" ] \
-    || warn "MESSAGE_MCP_TAG is ignored: message-mcp updates itself through its launcher, on its channel ($MCP_CHANNEL)"
+  # Only the commands that show or submit the launch need its channel, so a
+  # bad MESSAGE_MCP_CHANNEL cannot block uninstall, tags or help.
+  case "$cmd" in
+    install|""|update|doctor|status|mcp-url)
+      resolve_mcp_channel
+      [ -z "${MESSAGE_MCP_TAG:-}" ] \
+        || warn "MESSAGE_MCP_TAG is ignored: message-mcp updates itself through its launcher, on its channel ($MCP_CHANNEL)"
+      ;;
+  esac
 
   case "$cmd" in
     install)    cmd_install;;

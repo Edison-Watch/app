@@ -159,6 +159,8 @@ $script:MESSAGE_MCP_REPO = if ($env:MESSAGE_MCP_REPO) { $env:MESSAGE_MCP_REPO } 
 # (Resolve-McpChannel, once the backend is known).
 $script:MESSAGE_MCP_CHANNEL = if ($env:MESSAGE_MCP_CHANNEL) { $env:MESSAGE_MCP_CHANNEL } else { '' }
 $script:MCP_CHANNEL = 'stable'
+# True once this run submitted the launch (Write-Result says so).
+$script:SUBMITTED = $false
 $script:NODE_VERSION = if ($env:NODE_VERSION) { $env:NODE_VERSION } else { '' }
 $script:NODE_VERSION_FALLBACK = 'v24.20.0'
 
@@ -518,6 +520,15 @@ function Show-LegacyMoveHint {
     Info "a message-mcp binary from an earlier install is still in $($dirs -join ', '); to move '$($script:SERVER_NAME)' to the self-updating launch ($(Get-McpLaunchLine)), remove the server in the dashboard, then re-run: $($script:RERUN) install"
 }
 
+# What an already approved server keeps: its launch, which neither the legacy
+# hint's move nor a MESSAGE_MCP_CHANNEL override changes without a resubmit.
+function Show-ApprovedNotes {
+    Show-LegacyMoveHint
+    if ($script:MESSAGE_MCP_CHANNEL) {
+        Info "MESSAGE_MCP_CHANNEL does not change an approved server; remove '$($script:SERVER_NAME)' in the dashboard and re-run to submit it with --channel $($script:MCP_CHANNEL)"
+    }
+}
+
 # An earlier, unreleased version of this script put message-mcp in its own
 # folder and added that folder to the user PATH. Remove both.
 function Remove-OldMcpLayout {
@@ -608,8 +619,32 @@ function Install-NodeUserspace {
     return $true
 }
 
+# npx.cmd the daemon's Scheduled Task can run: it starts with the machine
+# and user PATH from the registry, plus its own runtimes\node. A directory a
+# profile script put only on this session's PATH is not among them.
+function Find-TaskVisibleNpx {
+    $dirs = @()
+    foreach ($scope in 'Machine', 'User') {
+        $p = [Environment]::GetEnvironmentVariable('Path', $scope)
+        if ($p) { $dirs += ($p -split ';') }
+    }
+    $dirs += $script:NODE_DIR
+    foreach ($d in $dirs) {
+        if (-not $d) { continue }
+        $d = [Environment]::ExpandEnvironmentVariables($d.Trim().Trim('"'))
+        if (-not $d) { continue }
+        $f = Join-Path $d 'npx.cmd'
+        if (Test-Path -LiteralPath $f -PathType Leaf) { return $f }
+    }
+    return $null
+}
+
 function Ensure-Node {
-    if (Test-Command 'npx.cmd') { return }
+    if (Test-Command 'npx.cmd') {
+        if (Find-TaskVisibleNpx) { return }
+        $here = (Get-Command 'npx.cmd' -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+        Info "npx at $here is only on this session's PATH, not the machine or user PATH the daemon's task starts with; the daemon needs a Node of its own in $($script:NODE_DIR)"
+    }
     $fix = "install Node from https://nodejs.org, then re-run: $($script:RERUN) install"
     if ($script:DRY_RUN) {
         Info "dep 'npx' missing; would download the official Node.js LTS zip into $($script:NODE_DIR) (per-user, no admin)"
@@ -1410,14 +1445,14 @@ function Submit-MessagesServer {
     if (Test-ServerRegistered $script:SERVER_NAME) {
         Ok "server '$($script:SERVER_NAME)' is already approved and bound to this device"
         $script:SERVER_STATE = 'approved'
-        Show-LegacyMoveHint
+        Show-ApprovedNotes
         return
     }
     if ($alt -and (Test-ServerRegistered $alt)) {
         $script:SERVER_NAME = $alt
         Ok "server '$($script:SERVER_NAME)' is already approved and bound to this device"
         $script:SERVER_STATE = 'approved'
-        Show-LegacyMoveHint
+        Show-ApprovedNotes
         return
     }
 
@@ -1459,6 +1494,7 @@ function Submit-MessagesServer {
         Die "sealgate-stdiod server add failed for '$tried'" "check 'sealgate-stdiod status' shows the daemon connected, then re-run: $($script:RERUN) install"
     }
     $script:SERVER_NAME = $tried
+    $script:SUBMITTED = $true
     if (Test-AutoApproved $out) {
         $script:SERVER_STATE = 'approved'
         Ok "'$($script:SERVER_NAME)' ($(Get-McpLaunchLine)) is registered; no dashboard approval needed"
@@ -1477,13 +1513,21 @@ function Submit-MessagesServer {
 function Write-Result {
     $mcpUrl = "$($script:SG_BACKEND)/mcp"
     if ($script:JSON) {
-        $obj = [ordered]@{ mcp_url = $mcpUrl; server = $script:SERVER_NAME; device_label = $script:DEVICE_LABEL; command = $script:MCP_COMMAND; args = [string[]](Get-McpArgs); channel = $script:MCP_CHANNEL }
+        # command/args/channel are the launch this script submits. Only when
+        # 'submitted' is true did this run register it: a server approved
+        # earlier keeps its launch, and the server list does not show it.
+        $obj = [ordered]@{ mcp_url = $mcpUrl; server = $script:SERVER_NAME; device_label = $script:DEVICE_LABEL; command = $script:MCP_COMMAND; args = [string[]](Get-McpArgs); channel = $script:MCP_CHANNEL; submitted = [bool]$script:SUBMITTED }
         Write-Output (ConvertTo-Json -InputObject $obj -Compress)
         return
     }
     Write-Output "mcp_url: $mcpUrl"
     Write-Output "server:  $($script:SERVER_NAME) (gateway prefix: $($script:SERVER_NAME)_*)"
     Write-Output "device:  $($script:DEVICE_LABEL) (display label)"
+    if ($script:SUBMITTED) {
+        Write-Output "launch:  $(Get-McpLaunchLine) (message-mcp $($script:MCP_CHANNEL) channel; updates itself)"
+    } else {
+        Write-Output "launch:  $(Get-McpLaunchLine) is what this script submits; a server approved earlier keeps the launch it was approved with"
+    }
     if ($script:SG_API_KEY) {
         Write-Output ''
         Write-Output '# add to Claude Code (gateway auth uses your SealGate API key):'
@@ -2063,7 +2107,9 @@ function Invoke-Main([string[]]$Argv) {
     if ($script:POSITIONAL.Count -gt 0) { Die "unexpected argument: $($script:POSITIONAL[0])" "run '$($script:PROG) --help' for usage" }
     Resolve-Backend
     Resolve-StdiodChannel
-    Resolve-McpChannel
+    # Only the commands that show or submit the launch need its channel, so a
+    # bad MESSAGE_MCP_CHANNEL cannot block uninstall, tags or help.
+    if (@('', 'install', 'update', 'doctor', 'status', 'mcp-url') -contains $cmd) { Resolve-McpChannel }
     switch ($cmd) {
         'install' { Invoke-CmdInstall }
         'update' { Invoke-CmdUpdate }
