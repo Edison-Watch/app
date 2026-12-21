@@ -304,7 +304,9 @@ Check 'from the previous release, update moves to the newest and writes the inst
     Assert ($r.Rc -eq 0) "to newest: rc=$($r.Rc) out=$($r.Out)"
     $v = Invoke-Native (Join-Path $installDir 'sealgate-stdiod.exe') @('--version')
     Assert ($v -match [regex]::Escape(($latest -replace '^v', ''))) "after update to ${latest}: $v"
-    $receipt = Get-Content -Raw (Join-Path (Split-Path -Parent (Get-StdiodConfigPath)) 'install-receipt.json') | ConvertFrom-Json
+    # The receipt goes in the config root (Write-InstallReceipt), which since
+    # named profiles is no longer the folder of the sign-in.
+    $receipt = Get-Content -Raw (Join-Path (Get-StdiodRoot) 'install-receipt.json') | ConvertFrom-Json
     Assert ($receipt.tag -eq $latest -and $receipt.source -eq 'oneliner') "receipt: $($receipt | ConvertTo-Json -Compress)"
 }
 Check 'sealgate-stdiod install refuses without a credential (no task registered)' {
@@ -419,9 +421,16 @@ Write-Host '== 6. past the human edge: login start, stub credential, supervisor,
 # install' register the Scheduled Task and the daemon report its reauth state,
 # and a full 'install' run goes through every step past login against a
 # backend that answers nothing.
-$cfgDir = Join-Path $env:USERPROFILE '.config\sealgate-stdiod'
-$cfgFile = Join-Path $cfgDir 'config.toml'
 $demo = 'https://demo-dashboard.sealgate.ai'
+# The sign-in for the demo backend: since named profiles, in its profile's
+# folder (profiles\demo), which the installer works out the same way. A stub
+# written to the config root would be moved there by the next daemon command,
+# out of reach of the checks below.
+$script:SG_BACKEND = $demo
+$script:PROFILE_OK = $false; $script:SG_PROFILE = ''; $script:SG_PROFILE_WANTED = $null
+$cfgFile = Get-StdiodConfigPath
+$cfgDir = Split-Path -Parent $cfgFile
+Write-Host "  sign-in: $cfgFile"
 $sid = ((Invoke-Native 'whoami' @('/user', '/fo', 'csv', '/nh')) -split ',')[-1].Trim().Trim('"')
 $taskName = "SealGate stdiod $sid"
 Write-Host "  task name: $taskName"

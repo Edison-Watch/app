@@ -25,6 +25,9 @@ lacks() { ! grep -q -- "$1" <<<"$2"; }
 # Only system tools: a real sealgate-stdiod, npx or jq elsewhere on PATH must
 # not change what the script does here.
 BASE_PATH="/usr/bin:/bin:/usr/sbin:/sbin"
+# Nor may a SealGate.app installed on this machine: the script also looks in
+# /Applications and asks Spotlight. Tests that want an app set their own.
+export SEALGATE_APP_PATHS=""
 
 echo "== syntax"
 check "bash -n" bash -n "$SCRIPT"
@@ -360,6 +363,83 @@ out="$(STUB_CONNECT= \
   in_home "$H" install --sg-backend https://sg.example --stdiod-tag v0.6.23)"; rc=$?
 check "no server is submitted before the daemon connects" \
   bash -c '[ "$1" -eq 0 ] && grep -q "$2" <<<"$3"' _ "$rc" "not registering the 'messages' server: the daemon has not registered its device yet" "$out"
+echo "== a daemon outside PATH (the desktop app's, a supervisor unit's, an install record's)"
+# Puts the stub daemon at $2 (outside PATH) behind a wrapper that logs which
+# copy ran, signed in the way the desktop app signs in (an API key).
+put_daemon_at() {
+  local h="$1" bin="$2"
+  rm -f "$h/.local/bin/sealgate-stdiod"
+  mkdir -p "$(dirname "$bin")"
+  printf '#!/bin/sh\n[ -z "${STUB_LOG:-}" ] || echo "bin=$0" >>"$STUB_LOG"\nexec "%s" "$@"\n' "$STUB_SRC" >"$bin"
+  chmod +x "$bin"
+  printf 'backend_url = "https://sg.example"\napi_key = "x"\n' >"$h/.config/sealgate-stdiod/profiles/release/config.toml"
+}
+# install as the app's user runs it; $1 = HOME, the rest go to the script.
+install_over() {
+  local h="$1"; shift
+  : >"$LOG"
+  STUB_LOG="$LOG" STUB_CONNECT=1 STUB_ADD_OUT='Registered messages (auto-approved)' \
+    in_home "$h" install --sg-backend https://sg.example --stdiod-tag v0.6.23 "$@"
+}
+LOG="$TMP/app.log"
+H="$(new_home app)"
+if [ "$(uname -s)" = Darwin ]; then
+  APP_BIN="$H/Apps/SealGate.app/Contents/Resources/bin/sealgate-stdiod"
+else
+  APP_BIN="$H/.local/share/sealgate/bin/sealgate-stdiod"
+fi
+put_daemon_at "$H" "$APP_BIN"
+out="$(SEALGATE_APP_PATHS="$H/Apps/SealGate.app" install_over "$H")"; rc=$?
+check "the desktop app's daemon is found: install exits 0" test "$rc" -eq 0
+check "no second daemon is downloaded" \
+  bash -c '[ ! -e "$1/.local/bin/sealgate-stdiod" ] && ! grep -q "downloading prebuilt" <<<"$2"' _ "$H" "$out"
+check "every daemon command runs the app's copy" \
+  bash -c 'grep "^bin=" "$1" | sort -u | grep -qx "bin=$2" && [ "$(grep -c "^bin=" "$1")" -gt 1 ]' _ "$LOG" "$APP_BIN"
+check "the server is submitted through it" grep -qxF -- "$(add_line messages stable)" "$LOG"
+
+H="$(new_home receipt)"
+REC_BIN="$H/opt/sealgate/sealgate-stdiod"
+put_daemon_at "$H" "$REC_BIN"
+mkdir -p "$H/.config/sealgate-stdiod/installs"
+printf '{\n  "id": "desktop",\n  "profile": "release",\n  "bin": "%s"\n}' "$REC_BIN" >"$H/.config/sealgate-stdiod/installs/desktop.json"
+out="$(SEALGATE_APP_PATHS= install_over "$H")"; rc=$?
+check "a daemon named only by an install record is used" \
+  bash -c '[ "$1" -eq 0 ] && grep -qx "bin=$2" "$3" && [ ! -e "$4/.local/bin/sealgate-stdiod" ]' _ "$rc" "$REC_BIN" "$LOG" "$H"
+
+H="$(new_home unit)"
+# A path the unit has to quote (systemd) or escape (plist): a space and an &.
+SUP_BIN="$H/super vised & co/sealgate-stdiod"
+put_daemon_at "$H" "$SUP_BIN"
+# Another copy, on PATH, which says so if it runs.
+printf '#!/bin/sh\n[ -z "${STUB_LOG:-}" ] || echo "bin=$0" >>"$STUB_LOG"\nexec "%s" "$@"\n' "$STUB_SRC" >"$H/.local/bin/sealgate-stdiod"
+chmod +x "$H/.local/bin/sealgate-stdiod"
+if [ "$(uname -s)" = Darwin ]; then
+  mkdir -p "$H/Library/LaunchAgents"
+  printf '<plist><dict><key>ProgramArguments</key><array>\n<string>%s</string>\n<string>run</string>\n</array></dict></plist>\n' \
+    "$(printf '%s' "$SUP_BIN" | sed 's/&/\&#38;/g')" >"$H/Library/LaunchAgents/com.sealgate.stdiod.plist"
+else
+  mkdir -p "$H/.config/systemd/user"
+  printf '[Service]\nExecStart="%s" run\n' "$SUP_BIN" >"$H/.config/systemd/user/sealgate-stdiod.service"
+fi
+out="$(SEALGATE_APP_PATHS= install_over "$H" --dry-run)"; rc=$?
+check "the supervisor unit's daemon wins over another copy on PATH (its path quoted or escaped)" \
+  bash -c '[ "$1" -eq 0 ] && grep -q "^bin=$2" "$3" && ! grep -q "^bin=$4" "$3"' _ "$rc" "$SUP_BIN" "$LOG" "$H/.local/bin/sealgate-stdiod"
+
+H="$(new_home apikey)"
+printf "backend_url = \"https://sg.example\"\napi_key = 'x'\n" >"$H/.config/sealgate-stdiod/profiles/release/config.toml"
+out="$(SEALGATE_APP_PATHS= install_over "$H")"; rc=$?
+check "a device the app signed in with an API key (a 'literal' TOML string) is not signed in again" \
+  bash -c '[ "$1" -eq 0 ] && ! grep -q " login" "$2" && grep -qxF -- "$3" "$2"' _ "$rc" "$LOG" "$(add_line messages stable)"
+printf 'backend_url = "https://sg.example"\napi_key = ""\nclient_access_token = ""\n' >"$H/.config/sealgate-stdiod/profiles/release/config.toml"
+out="$(SEALGATE_APP_PATHS= install_over "$H")"
+check "an empty api_key or token is no sign-in: the device is signed in" grep -q " login" "$LOG"
+
+H="$(new_home none no-node)"
+rm -f "$H/.local/bin/sealgate-stdiod"
+out="$(SEALGATE_APP_PATHS= in_home "$H" install --dry-run --sg-backend https://sg.example)"
+check "with no daemon anywhere, install still offers the download" \
+  has "dep 'sealgate-stdiod' missing; would download the prebuilt release binary" "$out"
+
 echo "== re-run over an earlier pending request (the 409 is this device's own)"
 H5="$(new_home pending)"
 printf 'backend_url = "https://sg.example"\nclient_access_token = "x"\nauthenticated_user_id = "abc123"\n' \

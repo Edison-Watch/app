@@ -912,6 +912,76 @@ function Get-StdiodActiveExe {
     return $exe
 }
 
+# The desktop app's install folders: SEALGATE_APP_PATHS (';'-separated) when
+# set, which replaces the rest (for tests, and an app kept elsewhere); else
+# where its uninstall entries say it went (the setup lets a person choose the
+# folder), then the per-user and per-machine defaults.
+function Get-SealGateAppDirs {
+    if ($null -ne $env:SEALGATE_APP_PATHS) { return @($env:SEALGATE_APP_PATHS -split ';' | Where-Object { $_ }) }
+    $dirs = @()
+    foreach ($key in 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*',
+                     'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*',
+                     'HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*') {
+        try {
+            Get-ItemProperty -Path $key -ErrorAction Stop |
+                Where-Object { $_.PSObject.Properties['DisplayName'] -and [string]$_.DisplayName -like 'SealGate*' -and $_.PSObject.Properties['InstallLocation'] -and $_.InstallLocation } |
+                ForEach-Object { $dirs += ([string]$_.InstallLocation).Trim('"') }
+        } catch { }
+    }
+    $dirs += (Join-Path $script:LOCALAPPDATA 'Programs\SealGate')
+    if ($env:ProgramFiles) { $dirs += (Join-Path $env:ProgramFiles 'SealGate') }
+    return $dirs
+}
+
+# Every place a sealgate-stdiod.exe can be on this machine, most authoritative
+# first (unchecked; some may not exist):
+#   1. the exe the Scheduled Task runs: that daemon is the one in charge
+#   2. the first one on PATH
+#   3. the install records stdiod keeps (installs\*.json, the desktop app's
+#      first, then each profile's install-receipt.json)
+#   4. the desktop app (resources\bin\sealgate-stdiod.exe in its install folder)
+#   5. this script's own, which the Windows setup program shares
+# The desktop app keeps its daemon inside its install folder, never on PATH,
+# so a PATH-only lookup missed it: install then downloaded a second daemon,
+# pointed the Scheduled Task at it and signed the machine in as a new device.
+function Get-StdiodCandidates {
+    $c = @()
+    $c += (Get-StdiodSupervisedExe).Trim('"')
+    $cmd = Get-Command 'sealgate-stdiod' -ErrorAction SilentlyContinue
+    if ($cmd) { $c += [string]$cmd.Source }
+    $root = Get-StdiodRoot
+    $receipts = @(Join-Path $root 'installs\desktop.json')
+    foreach ($glob in 'installs\*.json', 'profiles\*\install-receipt.json') {
+        $receipts += @(Get-ChildItem -Path (Join-Path $root $glob) -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
+    }
+    $receipts += (Join-Path $root 'install-receipt.json')
+    foreach ($r in $receipts) {
+        try { $b = [string](Get-Content -Raw -LiteralPath $r -ErrorAction Stop | ConvertFrom-Json).bin; if ($b) { $c += $b } } catch { }
+    }
+    foreach ($d in (Get-SealGateAppDirs)) { $c += (Join-Path $d 'resources\bin\sealgate-stdiod.exe') }
+    $c += $script:STDIOD_EXE
+    return $c
+}
+
+# The first candidate that is a file, or ''.
+function Find-Stdiod {
+    foreach ($c in (Get-StdiodCandidates)) {
+        if ($c -and (Test-Path -LiteralPath $c -PathType Leaf)) { return $c }
+    }
+    return ''
+}
+
+# Put the daemon Find-Stdiod picked first on PATH, so every 'sealgate-stdiod'
+# this script runs (and Get-Command, for owner and version) is that one.
+function Use-FoundStdiod {
+    $exe = Find-Stdiod
+    if (-not $exe) { return }
+    $cmd = Get-Command 'sealgate-stdiod' -ErrorAction SilentlyContinue
+    if ($cmd -and ([string]$cmd.Source -ieq $exe)) { return }
+    $env:Path = "$(Split-Path -Parent $exe);$env:Path"
+    Vlog "using the daemon at $exe"
+}
+
 function Get-StdiodOwner {
     $exe = Get-StdiodActiveExe
     if (-not $exe) { return 'none' }
@@ -1126,9 +1196,13 @@ function Get-StdiodStatePath {
     return (Join-Path (Get-StdiodDir) 'state.json')
 }
 
+# A browser sign-in saves client_access_token; the desktop app signs the
+# daemon in with an API key (api_key). Either one is a sign-in; an empty value
+# is none (the daemon ignores one too). TOML keys are case-sensitive; a string
+# is "basic" or 'literal'.
 function Test-StdiodLoggedIn {
     $f = Get-StdiodConfigPath
-    return ((Test-Path $f) -and ((Get-Content -Path $f -Raw -ErrorAction SilentlyContinue) -match 'client_access_token'))
+    return ((Test-Path $f) -and ((Get-Content -Path $f -Raw -ErrorAction SilentlyContinue) -cmatch '(?m)^\s*(client_access_token|api_key)\s*=\s*("[^"]+"|''[^'']+'')'))
 }
 
 # Real state of the saved credential: absent | live | dead | unknown. 'dead'
@@ -2106,8 +2180,10 @@ function Invoke-Main([string[]]$Argv) {
     # Invariant from here on: SG_BACKEND carries no trailing slash, whether it
     # came from the environment, a flag, or the saved session below.
     $script:SG_BACKEND = $script:SG_BACKEND -replace '/+$', ''
-    # An exe this script installed may not be on the user's PATH yet.
-    if ((Test-Path $script:STDIOD_EXE) -and -not (Test-Command 'sealgate-stdiod')) { $env:Path = "$($script:INSTALL_DIR);$env:Path" }
+    # The daemon in charge may not be on PATH: this script's own exe before the
+    # user's PATH picks it up, or the desktop app's, inside its install folder.
+    # Every subcommand should use that one rather than download a second.
+    Use-FoundStdiod
     if ((Test-Path (Join-Path $script:NODE_DIR 'npx.cmd')) -and -not (Test-Command 'npx.cmd')) { $env:Path = "$($script:NODE_DIR);$env:Path" }
     if ($script:POSITIONAL.Count -gt 0) { Die "unexpected argument: $($script:POSITIONAL[0])" "run '$($script:PROG) --help' for usage" }
     Resolve-Backend

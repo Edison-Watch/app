@@ -808,14 +808,39 @@ stdiod_supervised_bin() {
     Darwin)
       local plist="$HOME/Library/LaunchAgents/com.sealgate.stdiod.plist"
       [ -f "$plist" ] || return 0
-      # The first <string> inside ProgramArguments is the binary.
-      awk '/<key>ProgramArguments<\/key>/ { f = 1; next }
-           f && /<string>/ { sub(/.*<string>/, ""); sub(/<\/string>.*/, ""); print; exit }' "$plist"
+      # The first <string> inside ProgramArguments is the binary, with the
+      # XML references a path can carry (&amp;, &#38;, &#x26; ...) decoded in
+      # one pass, so a decoded & is never read as the start of another.
+      awk 'function hexval(h,  i, v) {
+             v = 0; h = tolower(h)
+             for (i = 1; i <= length(h); i++) v = v * 16 + index("0123456789abcdef", substr(h, i, 1)) - 1
+             return v
+           }
+           function xmldecode(s,  out, i, j, ent) {
+             out = ""
+             while ((i = index(s, "&")) > 0) {
+               out = out substr(s, 1, i - 1); s = substr(s, i)
+               j = index(s, ";"); ent = (j > 0) ? substr(s, 2, j - 2) : ""
+               if (ent == "amp") out = out "&"
+               else if (ent == "lt") out = out "<"
+               else if (ent == "gt") out = out ">"
+               else if (ent == "quot") out = out "\""
+               else if (ent == "apos") out = out "\047"
+               else if (ent ~ /^#[0-9]+$/) out = out sprintf("%c", substr(ent, 2) + 0)
+               else if (ent ~ /^#[xX][0-9a-fA-F]+$/) out = out sprintf("%c", hexval(substr(ent, 3)))
+               else { out = out "&"; s = substr(s, 2); continue }
+               s = substr(s, j + 1)
+             }
+             return out s
+           }
+           /<key>ProgramArguments<\/key>/ { f = 1; next }
+           f && /<string>/ { sub(/.*<string>/, ""); sub(/<\/string>.*/, ""); print xmldecode($0); exit }' "$plist"
       ;;
     Linux)
       local unit="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/sealgate-stdiod.service"
       [ -f "$unit" ] || return 0
-      sed -n 's/^ExecStart="\{0,1\}\([^" ]*\)"\{0,1\} .*/\1/p' "$unit" | head -n 1
+      # Quoted ("/path with spaces/sealgate-stdiod" run) or bare.
+      sed -n -e 's/^ExecStart="\([^"]*\)".*/\1/p' -e 't' -e 's/^ExecStart=\([^ ]*\).*/\1/p' "$unit" | head -n 1
       ;;
   esac
 }
@@ -829,6 +854,83 @@ stdiod_active_bin() {
   bin="$(stdiod_supervised_bin)"
   [ -n "$bin" ] || bin="$(command -v sealgate-stdiod 2>/dev/null || true)"
   printf '%s' "$bin"
+}
+
+# Every place a sealgate-stdiod binary can be on this machine, most
+# authoritative first, one path per line (unchecked; some may not exist):
+#   1. the binary the supervisor unit runs: that daemon is the one in charge
+#   2. the first one on PATH
+#   3. the install records stdiod keeps (installs/*.json, the desktop app's
+#      first, then each profile's install-receipt.json)
+#   4. the desktop app: SealGate.app in /Applications or ~/Applications
+#      (macOS; Spotlight is asked later, see find_stdiod); its stable copy (Linux)
+#   5. this script's own (~/.local/bin) and a cargo build (~/.cargo/bin)
+# The desktop app keeps its daemon inside its bundle, never on PATH, so a
+# PATH-only lookup missed it: install then downloaded a second daemon, pointed
+# the supervisor unit at it and signed the machine in as a new device.
+stdiod_candidates() {
+  local root f app
+  stdiod_supervised_bin
+  echo
+  command -v sealgate-stdiod 2>/dev/null || true
+  root="$(stdiod_root)"
+  for f in "$root/installs/desktop.json" "$root"/installs/*.json \
+           "$root"/profiles/*/install-receipt.json "$root/install-receipt.json"; do
+    [ -f "$f" ] || continue
+    sed -n 's/.*"bin"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$f" 2>/dev/null | head -n 1
+  done
+  case "$(uname -s)" in
+    Darwin)
+      # SEALGATE_APP_PATHS (colon-separated .app bundles) replaces both the
+      # usual folders and Spotlight: for tests, and an app kept elsewhere.
+      if [ -n "${SEALGATE_APP_PATHS+set}" ]; then
+        printf '%s\n' "$SEALGATE_APP_PATHS" | tr ':' '\n'
+      else
+        printf '%s\n' "/Applications/SealGate.app" "$HOME/Applications/SealGate.app"
+      fi | while IFS= read -r app; do
+        [ -n "$app" ] && printf '%s\n' "$app/Contents/Resources/bin/sealgate-stdiod"
+      done
+      ;;
+    Linux)
+      printf '%s\n' "$HOME/.local/share/sealgate/bin/sealgate-stdiod"
+      ;;
+  esac
+  printf '%s\n' "$HOME/.local/bin/sealgate-stdiod" "$HOME/.cargo/bin/sealgate-stdiod"
+}
+
+# SealGate.app wherever Spotlight knows it (macOS; nothing when
+# SEALGATE_APP_PATHS is set, or without mdfind).
+stdiod_spotlight_candidates() {
+  [ "$(uname -s)" = Darwin ] && [ -z "${SEALGATE_APP_PATHS+set}" ] || return 0
+  command -v mdfind >/dev/null 2>&1 || return 0
+  mdfind "kMDItemCFBundleIdentifier == 'com.sealgate.desktop'" 2>/dev/null \
+    | while IFS= read -r app; do
+        [ -n "$app" ] && printf '%s\n' "$app/Contents/Resources/bin/sealgate-stdiod"
+      done
+}
+
+# The first candidate that is an executable file, or empty. Spotlight is only
+# asked when none of the others is there, so most runs never wait on it.
+find_stdiod() {
+  local c list
+  for list in stdiod_candidates stdiod_spotlight_candidates; do
+    while IFS= read -r c; do
+      [ -n "$c" ] && [ -f "$c" ] && [ -x "$c" ] && { printf '%s' "$c"; return 0; }
+    done < <("$list")
+  done
+  return 0
+}
+
+# Put the daemon find_stdiod picked first on PATH, so every 'sealgate-stdiod'
+# this script runs (and command -v, for owner and version) is that one.
+adopt_stdiod() {
+  local bin dir
+  bin="$(find_stdiod)"
+  [ -n "$bin" ] || return 0
+  [ "$(command -v sealgate-stdiod 2>/dev/null || true)" = "$bin" ] && return 0
+  dir="$(dirname "$bin")"
+  PATH="$dir:$PATH"
+  vlog "using the daemon at $bin"
 }
 
 stdiod_owner() {
@@ -1532,7 +1634,11 @@ stdiod_state() { printf '%s' "${SEALGATE_STDIOD_STATE:-$(stdiod_dir)/state.json}
 # stdiod_credential_state.
 stdiod_logged_in() {
   local f; f="$(stdiod_config)"
-  [ -f "$f" ] && grep -q 'client_access_token' "$f" 2>/dev/null
+  # A browser sign-in saves client_access_token; the desktop app signs the
+  # daemon in with an API key (api_key). Either one is a sign-in.
+  # An empty value is no credential (the daemon ignores one too). TOML keys
+  # are case-sensitive; a string is "basic" or 'literal'.
+  [ -f "$f" ] && grep -qE "^[[:space:]]*(client_access_token|api_key)[[:space:]]*=[[:space:]]*(\"[^\"]+\"|'[^']+')" "$f" 2>/dev/null
 }
 
 # Cached result of stdiod_credential_state. Cleared after a successful login so
@@ -2482,6 +2588,9 @@ main() {
       case ":$PATH:" in *":$d:"*) ;; *) PATH="$d:$PATH";; esac
     fi
   done
+  # The daemon in charge may live outside PATH (inside the desktop app); every
+  # subcommand should use that one rather than download a second.
+  adopt_stdiod
   # Invariant from here on: SG_BACKEND carries no trailing slash, whether it
   # came from the environment, a flag, or the saved session below.
   SG_BACKEND="$(printf '%s' "$SG_BACKEND" | sed 's:/*$::')"
